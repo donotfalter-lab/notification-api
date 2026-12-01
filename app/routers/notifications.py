@@ -17,7 +17,7 @@ from app.schemas import (
 )
 from app.services import notifications as notification_service
 from app.services.api_keys import CurrentTenant
-from app.services.limits import reserve_email_quota
+from app.services.limits import check_backpressure, reserve_email_quota
 from app.services.notifications import QueueUnavailable, UnknownCustomers
 
 router = APIRouter(
@@ -37,6 +37,14 @@ def _queue_unavailable() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Queue unavailable, notification not accepted. Retry later.",
+    )
+
+
+async def _backpressure(redis: Redis, tenant: CurrentTenant, adding: int) -> None:
+    """503 + Retry-After for THIS tenant only, if its queue is already too deep."""
+    settings = get_settings()
+    await check_backpressure(
+        redis, tenant.id, adding, settings.tenant_max_queue, settings.tenant_backpressure_retry_after_seconds
     )
 
 
@@ -62,6 +70,7 @@ async def create_notification(
             response.headers["Idempotent-Replayed"] = "true"
             return NotificationAccepted(id=original.id, status=original.status)
 
+    await _backpressure(redis, tenant, 1)
     quota = await reserve_email_quota(redis, tenant.id, get_settings().plan_limits(tenant.plan), 1)
     try:
         accepted = await notification_service.create_notification(
@@ -90,6 +99,7 @@ async def create_notification_batch(
     session: AsyncSession = Depends(get_session),
     redis: Redis = Depends(get_redis),
 ):
+    await _backpressure(redis, tenant, len(body.notifications))
     # Every email in the batch counts; the whole batch is rejected if it doesn't fit.
     quota = await reserve_email_quota(
         redis, tenant.id, get_settings().plan_limits(tenant.plan), len(body.notifications)

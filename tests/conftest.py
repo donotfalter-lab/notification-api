@@ -129,9 +129,17 @@ class Api:
 
         return asyncio.run(go())
 
-    def queued_ids(self) -> list[str]:
-        """Ids waiting in the Redis queue, oldest first."""
-        return list(reversed(self.run(lambda r: r.lrange("notifications:queue", 0, -1))))
+    def queued_ids(self, tenant_id: str | None = None) -> list[str]:
+        """Notification ids waiting in tenant queues (one tenant, or all), oldest first."""
+
+        async def go(redis):
+            keys = [f"queue:tenant:{tenant_id}"] if tenant_id else [k async for k in redis.scan_iter("queue:tenant:*")]
+            ids = []
+            for key in sorted(keys):
+                ids += [entry.partition("|")[2] for entry in reversed(await redis.lrange(key, 0, -1))]
+            return ids
+
+        return self.run(go)
 
     def notification_rows(self) -> list[dict]:
         async def rows():

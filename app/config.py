@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     daily_email_quota_free: int = Field(default=5_000, ge=0)
     daily_email_quota_pro: int = Field(default=100_000, ge=0)
 
+    # Backpressure: once a tenant has this many jobs waiting, its new sends get 503
+    # (other tenants are unaffected) until its queue drains.
+    tenant_max_queue: int = Field(default=20_000, ge=1)
+    tenant_backpressure_retry_after_seconds: int = Field(default=5, ge=1)
+
     # Load testing: every plan's daily email quota becomes LOADTEST_DAILY_EMAIL_QUOTA,
     # so load tests measure the queue, not the quota. Rate limits still apply.
     loadtest_mode: bool = False
@@ -94,6 +99,8 @@ class WorkerSettings(Settings):
     smtp_fail_rate: float = Field(default=0.02, ge=0, le=1)
 
     worker_concurrency: int = Field(default=20, ge=1)
+    # Bulkhead: max jobs of any single tenant in flight at once, across all workers.
+    tenant_max_inflight: int = Field(default=5, ge=1)
     worker_max_attempts: int = Field(default=5, ge=1)
     # Retry n waits base * 2^(n-1) seconds (plus jitter), capped at worker_retry_max_seconds.
     worker_retry_base_seconds: float = Field(default=1, gt=0)

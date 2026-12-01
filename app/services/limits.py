@@ -33,13 +33,21 @@ def _warn_fail_open(what: str, exc: Exception) -> None:
 
 
 class LimitExceeded(Exception):
-    """Rendered as 429 {error, retry_after_seconds} with a Retry-After header."""
+    """Rendered as {error, retry_after_seconds} with a Retry-After header (429 by default;
+    503 for tenant backpressure)."""
 
-    def __init__(self, error: str, retry_after_seconds: float, headers: dict[str, str] | None = None):
+    def __init__(
+        self,
+        error: str,
+        retry_after_seconds: float,
+        headers: dict[str, str] | None = None,
+        status_code: int = 429,
+    ):
         super().__init__(error)
         self.error = error
         self.retry_after_seconds = retry_after_seconds
         self.headers = headers or {}
+        self.status_code = status_code
 
 
 # --- rate limit: token bucket ---------------------------------------------------------
@@ -188,3 +196,29 @@ async def reserve_email_quota(
             retry_after_seconds=math.ceil((midnight - now).total_seconds()),
         )
     return QuotaReservation(redis, key=key, count=count)
+
+
+# --- backpressure ------------------------------------------------------------------------
+
+
+async def check_backpressure(
+    redis: Redis, tenant_id: uuid.UUID, adding: int, max_queue: int, retry_after_seconds: int
+) -> None:
+    """Raise a 503 LimitExceeded if this tenant's queue is already too deep.
+
+    Only this tenant is affected; fails open if Redis is unreachable (the enqueue
+    itself would then fail with its own 503)."""
+    from app.services import queue  # local import: queue imports models, keep limits light
+
+    try:
+        depth = await queue.tenant_depth(redis, tenant_id)
+    except RedisError as exc:
+        _warn_fail_open("queue backpressure", exc)
+        return
+    if depth + adding > max_queue:
+        raise LimitExceeded(
+            f"Too many queued notifications for this tenant ({depth:,} waiting, limit {max_queue:,}). "
+            "New sends are paused until the queue drains; other tenants are unaffected.",
+            retry_after_seconds=retry_after_seconds,
+            status_code=503,
+        )

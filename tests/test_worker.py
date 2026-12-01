@@ -52,14 +52,15 @@ def queue_one(api, name="Ada Lovelace") -> str:
 
 
 def claim_and_process(api, sender, **overrides) -> str:
-    """Claim the next job the way the worker does (BLMOVE), then process it."""
+    """Claim the next job the way the worker does (fair claim), then process it.
+    Returns the queue entry ("tenant|notification")."""
 
     async def go(redis):
         worker = make_worker(api, redis, sender, **overrides)
-        job_id = await queue.claim(redis, worker.id, 0.1)
-        assert job_id is not None
-        await worker.process(job_id)
-        return job_id
+        entry = await queue.claim(redis, worker.id, worker.settings.tenant_max_inflight)
+        assert entry is not None
+        await worker.process(entry)
+        return entry
 
     return api.run(go)
 
@@ -105,12 +106,13 @@ def test_failed_send_schedules_retry_with_backoff(api):
     notification_id = queue_one(api)
     before = time.time()
 
-    claim_and_process(api, RecordingSender(fail=True))
+    entry = claim_and_process(api, RecordingSender(fail=True))
 
     row = api.notification_rows()[0]
     assert row["status"] == "queued" and row["attempts"] == 1
     assert "smtp down" in row["last_error"]
-    score = api.run(lambda r: r.zscore(queue.DELAYED, notification_id))
+    assert entry.endswith(notification_id)
+    score = api.run(lambda r: r.zscore(queue.DELAYED, entry))
     assert before + 0.8 <= score <= time.time() + 1.2  # base 1s, +/-20% jitter
     assert processing(api) == [] and api.queued_ids() == []
 
@@ -125,13 +127,13 @@ def test_backoff_is_exponential_and_capped(api):
 
 
 def test_last_attempt_failure_marks_failed_and_dead_letters(api):
-    notification_id = queue_one(api)
+    queue_one(api)
 
-    claim_and_process(api, RecordingSender(fail=True), worker_max_attempts=1)
+    entry = claim_and_process(api, RecordingSender(fail=True), worker_max_attempts=1)
 
     row = api.notification_rows()[0]
     assert row["status"] == "failed" and row["attempts"] == 1
-    assert api.run(lambda r: r.lrange(queue.DEAD, 0, -1)) == [notification_id]
+    assert api.run(lambda r: r.lrange(queue.DEAD, 0, -1)) == [entry]
     assert processing(api) == []
 
 
@@ -140,8 +142,8 @@ def test_already_sent_job_is_skipped(api):
     claim_and_process(api, RecordingSender())
 
     # A duplicate copy of the same job arrives (e.g. recovered from a crashed worker).
-    job_id = api.notification_rows()[0]["id"]
-    api.run(lambda r: queue.enqueue(r, job_id))
+    row = api.notification_rows()[0]
+    api.run(lambda r: queue.enqueue(r, row["tenant_id"], row["id"]))
     sender = RecordingSender()
     claim_and_process(api, sender)
 
@@ -152,43 +154,52 @@ def test_already_sent_job_is_skipped(api):
 # --- delayed retries, crash recovery, shutdown -------------------------------------
 
 
-def test_due_delayed_jobs_move_back_to_queue(api):
+def test_due_delayed_jobs_move_back_to_their_tenants_queue(api):
     async def go(redis):
-        await redis.zadd(queue.DELAYED, {"due": time.time() - 1, "later": time.time() + 60})
+        await redis.zadd(queue.DELAYED, {"t1|due": time.time() - 1, "t1|later": time.time() + 60})
         moved = await queue.promote_due(redis, time.time())
-        return moved, await redis.lrange(queue.QUEUE, 0, -1), await redis.zrange(queue.DELAYED, 0, -1)
+        return (
+            moved,
+            await redis.lrange(queue.tenant_queue("t1"), 0, -1),
+            await redis.zrange(queue.DELAYED, 0, -1),
+            await redis.smembers(queue.ACTIVE),
+        )
 
-    moved, queued, delayed = api.run(go)
-    assert moved == 1 and queued == ["due"] and delayed == ["later"]
+    moved, queued, delayed, active = api.run(go)
+    assert moved == 1 and queued == ["t1|due"] and delayed == ["t1|later"]
+    assert active == {"t1"}  # the tenant is back in the round robin
 
 
 def test_jobs_of_a_crashed_worker_are_recovered(api):
     async def go(redis):
         # A worker claimed two jobs, then died: registered, but its heartbeat expired.
         await redis.sadd(queue.WORKERS, "crashed")
-        await redis.lpush(queue.processing_key("crashed"), "job-1", "job-2")
+        await redis.lpush(queue.processing_key("crashed"), "t1|job-1", "t1|job-2")
+        await redis.sadd(queue.inflight_key("t1"), "job-1", "job-2")
         recovered = await queue.reap_dead_workers(redis, self_id="test-worker")
-        return recovered, await redis.lrange(queue.QUEUE, 0, -1), await redis.smembers(queue.WORKERS)
+        return (
+            recovered,
+            await redis.lrange(queue.tenant_queue("t1"), 0, -1),
+            await redis.smembers(queue.WORKERS),
+            await redis.scard(queue.inflight_key("t1")),
+        )
 
-    recovered, queued, workers = api.run(go)
+    recovered, queued, workers, inflight = api.run(go)
     assert recovered == {"crashed": 2}
-    assert sorted(queued) == ["job-1", "job-2"]
+    assert sorted(queued) == ["t1|job-1", "t1|job-2"]
     assert "crashed" not in workers
+    assert inflight == 0  # its bulkhead slots are released
 
 
 @pytest.fixture
 def blocking_claim(monkeypatch):
-    """fakeredis's BLMOVE returns immediately instead of blocking like real Redis,
-    which would make the worker's claim loop spin. Emulate the real blocking wait."""
-    real_claim = queue.claim
+    """fakeredis's BLPOP returns immediately instead of blocking like real Redis,
+    which would make an idle worker's loop spin. Emulate the real blocking wait."""
 
-    async def claim(redis, worker_id, timeout):
-        job_id = await real_claim(redis, worker_id, timeout)
-        if job_id is None:
-            await asyncio.sleep(min(timeout, 0.05))
-        return job_id
+    async def wait_for_work(redis, timeout):
+        await asyncio.sleep(min(timeout, 0.05))
 
-    monkeypatch.setattr(queue, "claim", claim)
+    monkeypatch.setattr(queue, "wait_for_work", wait_for_work)
 
 
 def test_live_worker_wrongly_reaped_re_registers_on_next_heartbeat(api):
@@ -242,7 +253,7 @@ def test_queue_stats_and_dead_letter_replay(api):
     claim_and_process(api, RecordingSender(fail=True), worker_max_attempts=1)
 
     stats = api.client.get("/admin/queue/stats", headers=api.admin).json()
-    assert stats == {"queued": 0, "processing": 0, "delayed": 0, "dead_letter": 1, "workers": 0}
+    assert stats == {"queued": 0, "processing": 0, "delayed": 0, "dead_letter": 1, "workers": 0, "tenants": []}
 
     r = api.client.post("/admin/dead-letter/replay", headers=api.admin)
     assert r.status_code == 200 and r.json() == {"replayed": 1}

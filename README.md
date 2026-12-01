@@ -78,6 +78,9 @@ Requires Docker with Docker Compose.
   a duplicate. The repeat response carries `Idempotent-Replayed: true`.
 - The customer must belong to your tenant, otherwise `422 Customer not found`.
 - If Redis is down, the API answers `503` and saves nothing, so retrying is safe.
+- **Backpressure:** if a tenant already has more than `TENANT_MAX_QUEUE` (default
+  20,000) emails waiting, its new sends get `503` with `Retry-After`. Only that
+  tenant is affected.
 
 ## Rate limits and quotas
 
@@ -107,9 +110,14 @@ the numbers in `.env` (`RATE_LIMIT_*`, `DAILY_EMAIL_QUOTA_*`).
 
 `worker/` runs as its own container (same image, `python -m worker.main`):
 
-- **Reliable queue:** it claims a job with `BLMOVE` from `notifications:queue`
-  into its own processing list and only removes it once the job is finished. If a
-  worker crashes, its heartbeat expires (30s) and another worker puts its jobs back.
+- **Per-tenant queues, fair scheduling:** each tenant has its own queue
+  (`queue:tenant:{id}`). Workers take one job from each active tenant in turn
+  (round robin), so a tenant with 50,000 queued jobs can't delay a tenant with 1.
+- **Bulkhead:** no tenant has more than `TENANT_MAX_INFLIGHT` (default 5) jobs in
+  flight at once, across all workers, so one tenant can't occupy every worker.
+- **Reliable queue:** a claimed job sits in the worker's processing list until it
+  is finished. If a worker crashes, its heartbeat expires (30s) and another worker
+  puts its jobs back at the front of their tenants' queues.
 - **Concurrency:** up to `WORKER_CONCURRENCY` (default 20) sends at once.
 - **Retries:** a failed send is retried after 1s, 2s, 4s, 8s (`WORKER_RETRY_BASE_SECONDS`,
   with jitter) using a Redis sorted set. After `WORKER_MAX_ATTEMPTS` (5) the
@@ -135,7 +143,7 @@ Protected by `Authorization: Bearer $ADMIN_TOKEN`:
 | POST | `/admin/tenants` | Create a tenant: `{"name": "...", "plan": "free" \| "pro"}` |
 | POST | `/admin/tenants/{id}/api-keys` | Create a key. The raw key is in the response **once only**; only its hash is stored. |
 | POST | `/admin/api-keys/{id}/revoke` | Revoke a key. It stops working immediately. |
-| GET | `/admin/queue/stats` | Counts: `queued`, `processing`, `delayed`, `dead_letter`, `workers`. |
+| GET | `/admin/queue/stats` | Counts: `queued`, `processing`, `delayed`, `dead_letter`, `workers`, plus `tenants`: queued and in-flight per tenant. |
 | POST | `/admin/dead-letter/replay` | Put every dead-lettered notification back on the queue with fresh attempts. |
 | GET | `/admin/stats/delivery?minutes=5` | Per tenant: count, and p50/p95/p99 of delivery latency (`sent_at - created_at`) for notifications created in the last N minutes (or `?since=<ISO time>`). |
 
