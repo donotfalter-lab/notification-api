@@ -2,7 +2,10 @@
 
 Run:  python -m worker.main   (docker compose runs this as the `worker` service)
 
-- Claims jobs with BLMOVE into its own processing list (reliable queue).
+- Claims jobs fairly: round-robin across tenants' queues, one job per tenant
+  per turn, never more than TENANT_MAX_INFLIGHT in flight for any one tenant
+  (across all workers). Claimed jobs sit in its own processing list until done
+  (reliable queue).
 - Runs up to WORKER_CONCURRENCY jobs at once (asyncio.Semaphore).
 - Failed sends retry with exponential backoff via a Redis sorted set; after
   WORKER_MAX_ATTEMPTS the notification is marked failed and dead-lettered.
@@ -23,6 +26,7 @@ from datetime import UTC, datetime
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import WorkerSettings, get_worker_settings
@@ -32,7 +36,7 @@ from worker.email import Sender, SmtpSender, render_body
 
 logger = logging.getLogger("worker")
 
-CLAIM_TIMEOUT_SECONDS = 1  # how long BLMOVE blocks; also bounds shutdown latency
+IDLE_WAIT_SECONDS = 1  # how long an idle worker blocks waiting for work; bounds shutdown latency
 PROMOTE_INTERVAL_SECONDS = 0.5  # how often delayed retries are checked
 HEARTBEAT_INTERVAL_SECONDS = 10
 HEARTBEAT_TTL_SECONDS = 30  # a worker silent this long is considered dead
@@ -66,12 +70,13 @@ class Worker:
         delay = min(s.worker_retry_base_seconds * 2 ** (attempt - 1), s.worker_retry_max_seconds)
         return delay * random.uniform(0.8, 1.2)
 
-    async def process(self, job_id: str) -> None:
+    async def process(self, entry: str) -> None:
+        _, job_id = queue.parse_entry(entry)
         try:
             notification_id = uuid.UUID(job_id)
         except ValueError:
             logger.error("job=%s dropped: not a notification id", job_id)
-            await queue.ack(self.redis, self.id, job_id)
+            await queue.ack(self.redis, self.id, entry)
             return
 
         async with self.sessions() as session, session.begin():
@@ -101,16 +106,16 @@ class Worker:
         # Committed. Only now update Redis, so a crash in between just re-runs the job.
 
         if outcome in ("skip", "sent"):
-            await queue.ack(self.redis, self.id, job_id)
+            await queue.ack(self.redis, self.id, entry)
         elif outcome == "retry":
             delay = self.retry_delay(attempt)
-            await queue.schedule_retry(self.redis, self.id, job_id, time.time() + delay)
+            await queue.schedule_retry(self.redis, self.id, entry, time.time() + delay)
             logger.warning(
                 "job=%s retry: attempt %d/%d failed (%s); next try in %.1fs",
                 job_id, attempt, self.settings.worker_max_attempts, error, delay,
             )
         else:  # "dead"
-            await queue.dead_letter(self.redis, self.id, job_id)
+            await queue.dead_letter(self.redis, self.id, entry)
             logger.error(
                 "job=%s failed: giving up after %d attempts (%s); moved to dead-letter",
                 job_id, attempt, error,
@@ -140,16 +145,17 @@ class Worker:
 
     # --- loops -------------------------------------------------------------------
 
-    async def _run_job(self, job_id: str) -> None:
+    async def _run_job(self, entry: str) -> None:
+        _, job_id = queue.parse_entry(entry)
         try:
-            await self.process(job_id)
+            await self.process(entry)
         except Exception:
             # Unexpected (e.g. DB down mid-job): nothing was committed, so try again
             # shortly. If Redis is down too, the job stays in our processing list and
             # is requeued when this worker shuts down or is reaped.
             logger.exception("job=%s crashed; retrying in %ds", job_id, CRASH_RETRY_SECONDS)
             try:
-                await queue.schedule_retry(self.redis, self.id, job_id, time.time() + CRASH_RETRY_SECONDS)
+                await queue.schedule_retry(self.redis, self.id, entry, time.time() + CRASH_RETRY_SECONDS)
             except RedisError:
                 logger.error("job=%s left in processing list for recovery", job_id)
         finally:
@@ -162,16 +168,22 @@ class Worker:
                 self._slots.release()
                 break
             try:
-                job_id = await queue.claim(self.redis, self.id, CLAIM_TIMEOUT_SECONDS)
+                entry = await queue.claim(self.redis, self.id, self.settings.tenant_max_inflight)
             except RedisError as exc:
                 self._slots.release()
                 logger.error("redis error while claiming: %s; retrying in 1s", exc)
                 await asyncio.sleep(1)
                 continue
-            if job_id is None:
+            if entry is None:
+                # Nothing claimable: queues empty, or every tenant with work is at its
+                # cap. Sleep until new work arrives or a slot frees up.
                 self._slots.release()
+                try:
+                    await queue.wait_for_work(self.redis, IDLE_WAIT_SECONDS)
+                except RedisError:
+                    await asyncio.sleep(1)
                 continue
-            task = asyncio.create_task(self._run_job(job_id))
+            task = asyncio.create_task(self._run_job(entry))
             self._in_flight.add(task)
             task.add_done_callback(self._in_flight.discard)
 
@@ -188,6 +200,7 @@ class Worker:
     async def heartbeat_and_reap(self) -> None:
         while not self.stopping.is_set():
             try:
+                await self._migrate_legacy(include_delayed=False)
                 if await queue.heartbeat(self.redis, self.id, HEARTBEAT_TTL_SECONDS):
                     logger.warning(
                         "worker %s was missing from the worker registry (presumed dead after a "
@@ -196,9 +209,15 @@ class Worker:
                     )
                 for dead_id, moved in (await queue.reap_dead_workers(self.redis, self.id)).items():
                     logger.warning("recovered %d job(s) from dead worker %s", moved, dead_id)
-            except RedisError as exc:
-                logger.error("redis error during heartbeat: %s", exc)
+            except (RedisError, SQLAlchemyError, OSError) as exc:
+                logger.error("error during heartbeat: %s", exc)
             await self._sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+    async def _migrate_legacy(self, include_delayed: bool) -> None:
+        async with self.sessions() as session:
+            moved = await queue.migrate_legacy(session, self.redis, include_delayed=include_delayed)
+        if moved:
+            logger.info("moved %d job(s) from the old shared queue into per-tenant queues", moved)
 
     async def _sleep(self, seconds: float) -> None:
         """Sleep, but wake immediately on shutdown."""
@@ -209,9 +228,12 @@ class Worker:
 
     async def run(self) -> None:
         await queue.register_worker(self.redis, self.id, HEARTBEAT_TTL_SECONDS)
+        await self._migrate_legacy(include_delayed=True)
         logger.info(
-            "worker %s started: concurrency=%d max_attempts=%d smtp=%s:%d delay<=%dms fail_rate=%.2f",
-            self.id, self.settings.worker_concurrency, self.settings.worker_max_attempts,
+            "worker %s started: concurrency=%d tenant_max_inflight=%d max_attempts=%d "
+            "smtp=%s:%d delay<=%dms fail_rate=%.2f",
+            self.id, self.settings.worker_concurrency, self.settings.tenant_max_inflight,
+            self.settings.worker_max_attempts,
             self.settings.smtp_host, self.settings.smtp_port,
             self.settings.smtp_delay_ms, self.settings.smtp_fail_rate,
         )
@@ -243,10 +265,10 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_worker_settings()
 
-    # Separate client from the API's: BLMOVE blocks, so the socket timeout must be
-    # longer than the claim timeout.
+    # Separate client from the API's: waiting for work blocks (BLPOP), so the socket
+    # timeout must be longer than the idle wait.
     redis = Redis.from_url(
-        settings.redis_url, decode_responses=True, socket_timeout=CLAIM_TIMEOUT_SECONDS + 5
+        settings.redis_url, decode_responses=True, socket_timeout=IDLE_WAIT_SECONDS + 5
     )
     # One DB connection per concurrent job.
     engine = create_async_engine(

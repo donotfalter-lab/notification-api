@@ -103,12 +103,20 @@ class NotificationOut(BaseModel):
 # --- admin: queue ---
 
 
+class TenantQueueDepth(BaseModel):
+    tenant_id: uuid.UUID
+    tenant: str | None = Field(description="Tenant name (null if the tenant no longer exists)")
+    queued: int = Field(description="Jobs waiting in this tenant's queue")
+    inflight: int = Field(description="Jobs being processed right now (capped by TENANT_MAX_INFLIGHT)")
+
+
 class QueueStats(BaseModel):
-    queued: int
+    queued: int = Field(description="Total waiting across all tenants")
     processing: int
-    delayed: int
+    delayed: int = Field(description="Waiting to be retried")
     dead_letter: int
     workers: int
+    tenants: list[TenantQueueDepth] = Field(description="Tenants with queued or in-flight jobs, deepest first")
 
 
 class ReplayResult(BaseModel):

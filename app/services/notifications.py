@@ -48,11 +48,11 @@ async def _check_customers(session: AsyncSession, tenant_id: uuid.UUID, ids: set
 
 
 async def _enqueue_or_rollback(
-    session: AsyncSession, redis: Redis, ids: list[uuid.UUID]
+    session: AsyncSession, redis: Redis, tenant_id: uuid.UUID, ids: list[uuid.UUID]
 ) -> None:
-    """Push to Redis; if that fails, delete the rows so a client retry starts clean."""
+    """Push to the tenant's queue; if that fails, delete the rows so a client retry starts clean."""
     try:
-        await queue.enqueue(redis, *ids)
+        await queue.enqueue(redis, tenant_id, *ids)
     except RedisError as exc:
         logger.error("Could not enqueue %d notification(s): %s", len(ids), exc)
         await session.execute(delete(Notification).where(Notification.id.in_(ids)))
@@ -99,7 +99,7 @@ async def create_notification(
         return Accepted(id=original.id, status=original.status, replayed=True)
 
     await session.commit()
-    await _enqueue_or_rollback(session, redis, [new_id])
+    await _enqueue_or_rollback(session, redis, tenant_id, [new_id])
     return Accepted(id=new_id, status="queued")
 
 
@@ -127,7 +127,7 @@ async def create_batch(
     await session.commit()
 
     ids = [row["id"] for row in rows]
-    await _enqueue_or_rollback(session, redis, ids)
+    await _enqueue_or_rollback(session, redis, tenant_id, ids)
     return [Accepted(id=i, status="queued") for i in ids]
 
 

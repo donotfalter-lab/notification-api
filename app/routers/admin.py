@@ -3,6 +3,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from redis.asyncio import Redis
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,8 +71,14 @@ async def revoke_api_key(
 
 
 @router.get("/queue/stats", response_model=QueueStats)
-async def queue_stats(redis: Redis = Depends(get_redis)):
-    return await queue.stats(redis)
+async def queue_stats(redis: Redis = Depends(get_redis), session: AsyncSession = Depends(get_session)):
+    """Queue totals plus depth and in-flight count per tenant."""
+    result = await queue.stats(redis)
+    ids = [uuid.UUID(t["tenant_id"]) for t in result["tenants"]]
+    names = dict((await session.execute(select(Tenant.id, Tenant.name).where(Tenant.id.in_(ids)))).all()) if ids else {}
+    for t in result["tenants"]:
+        t["tenant"] = names.get(uuid.UUID(t["tenant_id"]))
+    return result
 
 
 @router.post("/dead-letter/replay", response_model=ReplayResult)

@@ -33,7 +33,7 @@ app = FastAPI(title="Notification API", version="0.1.0", lifespan=lifespan)
 @app.exception_handler(LimitExceeded)
 async def limit_exceeded_handler(request: Request, exc: LimitExceeded) -> JSONResponse:
     return JSONResponse(
-        status_code=429,
+        status_code=exc.status_code,
         content={"error": exc.error, "retry_after_seconds": exc.retry_after_seconds},
         headers={**exc.headers, "Retry-After": str(max(1, math.ceil(exc.retry_after_seconds)))},
     )

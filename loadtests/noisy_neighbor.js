@@ -46,6 +46,10 @@ for (const name of [NOISY_TENANT, ...QUIET_TENANTS]) {
 // Responses by tenant and status, so 429s or 5xx show up clearly in the summary.
 const accepted = new Counter('notifications_accepted');
 const rejected = new Counter('notifications_rejected');
+// Emails refused with 503 because the tenant's own queue was full (backpressure).
+// Expected for the noisy tenant once its backlog hits TENANT_MAX_QUEUE.
+const backpressured = new Counter('notifications_backpressured');
+const NOISY_EXPECTED = http.expectedStatuses(202, 503);
 
 const scenarios = {};
 if (NOISY_ON) {
@@ -81,6 +85,9 @@ export const options = {
   thresholds: {
     'http_req_duration{scenario:noisy}': ['p(95)>=0'],
     'http_req_duration{tenant_class:quiet}': ['p(95)>=0'],
+    // Quiet tenants must never be refused. (The noisy tenant's 503s are backpressure
+    // doing its job, so they don't count as failures.)
+    'http_req_failed{tenant_class:quiet}': ['rate<0.01'],
     'http_req_failed': ['rate<0.01'],
   },
   summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
@@ -88,12 +95,18 @@ export const options = {
 
 function send(path, body, tenantName, tenantClass, emails) {
   const t = tenants[tenantName];
-  const res = http.post(`${API}${path}`, JSON.stringify(body), {
+  const params = {
     headers: { 'Content-Type': 'application/json', 'X-API-Key': t.api_key },
     tags: { tenant: tenantName, tenant_class: tenantClass },
-  });
-  const ok = check(res, { 'accepted (202)': (r) => r.status === 202 });
+  };
+  if (tenantClass === 'noisy') params.responseCallback = NOISY_EXPECTED;
+  const res = http.post(`${API}${path}`, JSON.stringify(body), params);
   const tags = { tenant: tenantName, status: String(res.status) };
+  if (tenantClass === 'noisy' && res.status === 503) {
+    backpressured.add(emails, tags);
+    return;
+  }
+  const ok = check(res, { 'accepted (202)': (r) => r.status === 202 });
   (ok ? accepted : rejected).add(emails, tags);
 }
 
@@ -143,7 +156,8 @@ export function teardown(data) {
   }
   const drainStart = Date.now();
   let q = admin('/admin/queue/stats');
-  console.log(`load finished. Queue right now: ${JSON.stringify(q)}`);
+  const perTenant = q.tenants.map((t) => `${t.tenant}: ${t.queued} queued, ${t.inflight} in flight`).join('; ');
+  console.log(`load finished. Queue right now: queued=${q.queued} processing=${q.processing} delayed=${q.delayed} [${perTenant}]`);
   while (q.queued + q.processing + q.delayed > 0 && (Date.now() - drainStart) / 1000 < DRAIN_TIMEOUT) {
     sleep(5);
     q = admin('/admin/queue/stats');
