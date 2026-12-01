@@ -175,6 +175,36 @@ When the load stops it waits for the queue to drain, then prints delivery
 latency per tenant from `/admin/stats/delivery`. Options: `-e NOISY=off`
 (baseline without acme), `-e DURATION=30s`, `-e DRAIN_TIMEOUT=600`.
 
+### Test suite
+
+```bash
+make smoke     # also: load, stress, spike, soak, noisy
+TIME_SCALE=0.1 make load   # same shape, 10x shorter (not for noisy)
+make dev       # back to the normal dev setup
+```
+
+Each target starts the stack with `docker-compose.loadtest.yml` (4 uvicorn
+processes without reload, 3 workers, `LOADTEST_MODE=true`) and runs one script.
+Seed first if `loadtests/keys.json` doesn't exist.
+
+| Script | Shape | Length |
+| --- | --- | --- |
+| `smoke.js` | 2 users | 30 s |
+| `load.js` | ramp to 100 users over 2 min, hold 5 min, ramp down | 8 min |
+| `stress.js` | 100, 200, 400, 800 users (1 min step up + 2 min hold each) | 13 min |
+| `spike.js` | 10 users, jump to 500 for 1 min, back to 10 | 4.5 min |
+| `soak.js` | 50 users | 32 min |
+
+- **Users:** each picks one tenant (acme 30%, globex 30%, the free tenants share
+  40%) and repeats: 70% send one email, 20% send a batch of 10 to 50, 10% check
+  one sent earlier, with 0.5 to 2 seconds between actions.
+- **Pass/fail:** p95 < 200 ms, p99 < 500 ms, failed requests < 1%, checks > 99%.
+- **429 is not a failure** but is tracked as `rate_limited`. Rejected requests are
+  fast, so when many are limited look at `accepted_duration`, not only
+  `http_req_duration`. 503 (backpressure) does count as a failure.
+- Results are split by `endpoint` and `tenant`. Those lines always show a check
+  mark: they are there for the breakdown, not as pass/fail criteria.
+
 ### Noisy neighbor results
 
 Delivery latency (`sent_at - created_at`) for the quiet tenants:
