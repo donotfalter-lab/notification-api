@@ -4,12 +4,14 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.cache import redis_client
 from app.config import LOADTEST_DAILY_EMAIL_QUOTA, get_settings
 from app.db import engine
 from app.routers import admin, customers, health, notifications
 from app.services.limits import LimitExceeded
+from app.timeout import RequestTimeoutMiddleware
 
 
 logger = logging.getLogger("app")
@@ -39,6 +41,16 @@ async def limit_exceeded_handler(request: Request, exc: LimitExceeded) -> JSONRe
     )
 
 
+@app.exception_handler(PoolTimeoutError)
+async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> JSONResponse:
+    logger.warning("No database connection became free in time; answering 503")
+    return JSONResponse(
+        status_code=503,
+        content={"error": "The service is busy. Retry shortly.", "retry_after_seconds": 1},
+        headers={"Retry-After": "1"},
+    )
+
+
 @app.middleware("http")
 async def add_rate_limit_headers(request: Request, call_next):
     """Copy X-RateLimit-* (set by the rate limit dependency) onto every response,
@@ -48,6 +60,8 @@ async def add_rate_limit_headers(request: Request, call_next):
         response.headers[name] = value
     return response
 
+
+app.add_middleware(RequestTimeoutMiddleware)  # added last, so it wraps everything above
 
 app.include_router(health.router)
 app.include_router(customers.router)

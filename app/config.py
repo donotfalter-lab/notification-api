@@ -29,6 +29,18 @@ class Settings(BaseSettings):
     postgres_port: int = 5432
 
     db_echo: bool = False
+    # Hard cap on connections per API process. Keep the total below Postgres's limit:
+    # API processes * DB_POOL_SIZE + workers * WORKER_DB_POOL_SIZE < max_connections.
+    db_pool_size: int = Field(default=12, ge=1)
+    # How long to wait for a free connection before answering 503.
+    db_pool_timeout_seconds: float = Field(default=5, gt=0)
+    db_connect_timeout_seconds: float = Field(default=5, gt=0)
+    # Postgres stops any single statement that runs longer than this.
+    db_statement_timeout_seconds: float = Field(default=10, gt=0)
+
+    # No client waits longer than this for a response (504). Admin reports get more time.
+    request_timeout_seconds: float = Field(default=10, gt=0)
+    admin_request_timeout_seconds: float = Field(default=60, gt=0)
 
     redis_url: str
 
@@ -99,6 +111,8 @@ class WorkerSettings(Settings):
     smtp_fail_rate: float = Field(default=0.02, ge=0, le=1)
 
     worker_concurrency: int = Field(default=20, ge=1)
+    # Hard cap on database connections per worker; jobs wait for a free one.
+    worker_db_pool_size: int = Field(default=12, ge=1)
     # Bulkhead: max jobs of any single tenant in flight at once, across all workers.
     tenant_max_inflight: int = Field(default=5, ge=1)
     worker_max_attempts: int = Field(default=5, ge=1)
