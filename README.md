@@ -175,6 +175,19 @@ When the load stops it waits for the queue to drain, then prints delivery
 latency per tenant from `/admin/stats/delivery`. Options: `-e NOISY=off`
 (baseline without acme), `-e DURATION=30s`, `-e DRAIN_TIMEOUT=600`.
 
+### Noisy neighbor results
+
+Delivery latency (`sent_at - created_at`) for the quiet tenants:
+
+| Quiet tenants | p50 | p95 |
+| --- | --- | --- |
+| Baseline (no acme) | 47 to 50 ms | 73 to 75 ms |
+| Before the fix (acme flooding) | 159 to 163 s | 315 to 320 s |
+| After the fix (acme flooding) | 55 to 57 ms | 81 to 99 ms |
+
+"The fix" is per-tenant queues with round-robin scheduling, a per-tenant
+in-flight cap, and backpressure (see [The email worker](#the-email-worker)).
+
 ## Running tests
 
 ```bash
