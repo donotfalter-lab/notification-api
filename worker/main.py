@@ -27,9 +27,10 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import WorkerSettings, get_worker_settings
+from app.db import make_engine
 from app.models import Customer, Notification
 from app.services import queue
 from worker.email import Sender, SmtpSender, render_body
@@ -270,10 +271,7 @@ async def main() -> None:
     redis = Redis.from_url(
         settings.redis_url, decode_responses=True, socket_timeout=IDLE_WAIT_SECONDS + 5
     )
-    # One DB connection per concurrent job.
-    engine = create_async_engine(
-        settings.database_url, pool_size=settings.worker_concurrency, max_overflow=5, pool_pre_ping=True
-    )
+    engine = make_engine(settings, settings.worker_db_pool_size)
     worker = Worker(
         settings=settings,
         redis=redis,

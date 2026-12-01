@@ -185,7 +185,8 @@ make dev       # back to the normal dev setup
 
 Each target starts the stack with `docker-compose.loadtest.yml` (4 uvicorn
 processes without reload, 3 workers, `LOADTEST_MODE=true`) and runs one script.
-Seed first if `loadtests/keys.json` doesn't exist.
+It waits for the queue to drain first (`DRAIN_TIMEOUT`, default 900 s). Seed first
+if `loadtests/keys.json` doesn't exist.
 
 | Script | Shape | Length |
 | --- | --- | --- |
@@ -217,6 +218,18 @@ Delivery latency (`sent_at - created_at`) for the quiet tenants:
 
 "The fix" is per-tenant queues with round-robin scheduling, a per-tenant
 in-flight cap, and backpressure (see [The email worker](#the-email-worker)).
+
+## Connection limits and timeouts
+
+- **Database connections** are capped per process (`DB_POOL_SIZE`,
+  `WORKER_DB_POOL_SIZE`). When all are busy, requests wait up to
+  `DB_POOL_TIMEOUT_SECONDS`, then get `503` with `Retry-After`. The caps are per
+  process, so if you add API processes or workers, keep
+  `API processes * DB_POOL_SIZE + workers * WORKER_DB_POOL_SIZE` below 97.
+- **Request timeout:** `504` after `REQUEST_TIMEOUT_SECONDS` (`/admin`:
+  `ADMIN_REQUEST_TIMEOUT_SECONDS`). The work isn't cancelled, so a timed-out send may
+  still be accepted; retry it with the same `Idempotency-Key`. Database statements
+  stop after `DB_STATEMENT_TIMEOUT_SECONDS`.
 
 ## Running tests
 

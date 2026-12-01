@@ -5,6 +5,8 @@ from datetime import datetime
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
+
 # Delivery latency = sent_at - created_at (time from the API accepting the request
 # to the worker handing the email to SMTP). percentile_cont ignores NULLs, so
 # percentiles cover only sent notifications; counts cover everything created.
@@ -36,6 +38,9 @@ def _ms(seconds) -> float | None:
 
 async def delivery_stats(session: AsyncSession, minutes: int, since: datetime | None = None) -> list[dict]:
     """Notifications created since `since`, or else in the last `minutes` minutes."""
+    # A report over many rows may need longer than normal queries (this transaction only).
+    limit_ms = int(get_settings().admin_request_timeout_seconds * 1000)
+    await session.execute(text(f"SET LOCAL statement_timeout = {limit_ms}"))
     rows = (await session.execute(_DELIVERY_SQL, {"minutes": minutes, "since": since})).mappings().all()
     result = []
     for row in rows:
