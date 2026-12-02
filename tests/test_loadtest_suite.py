@@ -25,11 +25,15 @@ def test_thresholds():
     assert "expectedStatuses(200, 202, 429)" in source
 
 
-def test_compose_override_runs_api_with_4_workers_without_reload_and_3_worker_replicas():
+def test_compose_override_scales_api_and_workers_without_reload():
     services = yaml.safe_load((ROOT / "docker-compose.loadtest.yml").read_text())["services"]
-    assert "--workers 4" in services["api"]["command"]
+    assert "--workers ${API_PROCESSES:-4}" in services["api"]["command"]
     assert "--reload" not in services["api"]["command"]
-    assert services["worker"]["deploy"]["replicas"] == 3
+    assert services["worker"]["deploy"]["replicas"] == "${WORKER_REPLICAS:-6}"
+    # Every process gets the real counts, for the connection budget check.
+    for name in ("api", "worker"):
+        env = services[name]["environment"]
+        assert env["API_PROCESSES"] == "${API_PROCESSES:-4}" and env["WORKER_REPLICAS"] == "${WORKER_REPLICAS:-6}"
 
 
 def test_makefile_has_a_target_per_test():

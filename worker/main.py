@@ -6,7 +6,7 @@ Run:  python -m worker.main   (docker compose runs this as the `worker` service)
   per turn, never more than TENANT_MAX_INFLIGHT in flight for any one tenant
   (across all workers). Claimed jobs sit in its own processing list until done
   (reliable queue).
-- Runs up to WORKER_CONCURRENCY jobs at once (asyncio.Semaphore).
+- Runs up to min(WORKER_CONCURRENCY, WORKER_DB_POOL_SIZE) jobs at once.
 - Failed sends retry with exponential backoff via a Redis sorted set; after
   WORKER_MAX_ATTEMPTS the notification is marked failed and dead-lettered.
 - Heartbeats so other workers can recover its jobs if it crashes.
@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import bindparam, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -42,6 +42,30 @@ PROMOTE_INTERVAL_SECONDS = 0.5  # how often delayed retries are checked
 HEARTBEAT_INTERVAL_SECONDS = 10
 HEARTBEAT_TTL_SECONDS = 30  # a worker silent this long is considered dead
 CRASH_RETRY_SECONDS = 5  # retry delay after an unexpected (non-send) error
+
+# The job's two statements, built once (building them per job was a visible share of
+# CPU). Plain SQL via Core: no ORM objects, identity map or flush.
+# Lock the row so a duplicate copy of a job (e.g. one recovered from a worker that was
+# presumed dead) can't be sent twice at the same time.
+LOAD_JOB = (
+    select(
+        Notification.tenant_id, Notification.status, Notification.attempts,
+        Notification.subject, Notification.body, Customer.email, Customer.name,
+    )
+    .join(Customer, Customer.id == Notification.customer_id)
+    .where(Notification.id == bindparam("p_id"))
+    .with_for_update(of=Notification, skip_locked=True)
+)
+RECORD_ATTEMPT = (
+    update(Notification)
+    .where(Notification.id == bindparam("p_id"))
+    .values(
+        attempts=bindparam("p_attempts"),
+        last_error=bindparam("p_last_error"),
+        status=bindparam("p_status"),
+        sent_at=bindparam("p_sent_at"),
+    )
+)
 
 
 class Worker:
@@ -60,7 +84,11 @@ class Worker:
         self.send = send
         self.id = worker_id or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.stopping = asyncio.Event()
-        self._slots = asyncio.Semaphore(settings.worker_concurrency)
+        # Every running job holds a DB connection while it sends, so never take on more
+        # jobs than the pool has connections: extra ones would only sit waiting while
+        # counting against their tenant's in-flight cap.
+        self.concurrency = min(settings.worker_concurrency, settings.worker_db_pool_size)
+        self._slots = asyncio.Semaphore(self.concurrency)
         self._in_flight: set[asyncio.Task] = set()
 
     # --- one job ---------------------------------------------------------------
@@ -81,29 +109,25 @@ class Worker:
             return
 
         async with self.sessions() as session, session.begin():
-            # Lock the row so a duplicate copy of this job (e.g. one recovered from a
-            # worker that was presumed dead) can't be sent twice at the same time.
-            row = (
-                await session.execute(
-                    select(Notification, Customer.email, Customer.name)
-                    .join(Customer, Customer.id == Notification.customer_id)
-                    .where(Notification.id == notification_id)
-                    .with_for_update(of=Notification, skip_locked=True)
-                )
-            ).one_or_none()
+            db = await session.connection()
+            row = (await db.execute(LOAD_JOB, {"p_id": notification_id})).one_or_none()
 
             if row is None:
                 logger.warning("job=%s skipped: notification missing or locked by another worker", job_id)
                 outcome = "skip"
+            elif row.status != "queued":
+                logger.info("job=%s skipped: already %s", job_id, row.status)
+                outcome = "skip"
             else:
-                notification, email, name = row
-                if notification.status != "queued":
-                    logger.info("job=%s skipped: already %s", job_id, notification.status)
-                    outcome = "skip"
-                else:
-                    outcome = await self._attempt(notification, email, name)
-                    attempt = notification.attempts
-                    error = notification.last_error
+                attempt = row.attempts + 1
+                outcome, error = await self._attempt(notification_id, row, attempt)
+                await db.execute(RECORD_ATTEMPT, {
+                    "p_id": notification_id,
+                    "p_attempts": attempt,
+                    "p_last_error": error,
+                    "p_status": {"sent": "sent", "dead": "failed"}.get(outcome, "queued"),
+                    "p_sent_at": datetime.now(UTC) if outcome == "sent" else None,
+                })
         # Committed. Only now update Redis, so a crash in between just re-runs the job.
 
         if outcome in ("skip", "sent"):
@@ -122,27 +146,20 @@ class Worker:
                 job_id, attempt, error,
             )
 
-    async def _attempt(self, notification: Notification, email: str, name: str) -> str:
-        notification.attempts += 1
+    async def _attempt(self, notification_id: uuid.UUID, row, attempt: int) -> tuple[str, str | None]:
+        """Send once. Returns (outcome, last_error): sent, retry or dead."""
         logger.info(
             "job=%s picked up: tenant=%s to=%s attempt %d/%d",
-            notification.id, notification.tenant_id, email,
-            notification.attempts, self.settings.worker_max_attempts,
+            notification_id, row.tenant_id, row.email, attempt, self.settings.worker_max_attempts,
         )
         try:
-            await self.send(to=email, subject=notification.subject, text=render_body(name, notification.body))
+            await self.send(to=row.email, subject=row.subject, text=render_body(row.name, row.body))
         except Exception as exc:  # any send failure is retryable
-            notification.last_error = f"{type(exc).__name__}: {exc}"[:1000]
-            if notification.attempts >= self.settings.worker_max_attempts:
-                notification.status = "failed"
-                return "dead"
-            return "retry"
+            error = f"{type(exc).__name__}: {exc}"[:1000]
+            return ("dead" if attempt >= self.settings.worker_max_attempts else "retry"), error
 
-        notification.status = "sent"
-        notification.sent_at = datetime.now(UTC)
-        notification.last_error = None
-        logger.info("job=%s sent: to=%s attempt %d", notification.id, email, notification.attempts)
-        return "sent"
+        logger.info("job=%s sent: to=%s attempt %d", notification_id, row.email, attempt)
+        return "sent", None
 
     # --- loops -------------------------------------------------------------------
 
@@ -233,7 +250,7 @@ class Worker:
         logger.info(
             "worker %s started: concurrency=%d tenant_max_inflight=%d max_attempts=%d "
             "smtp=%s:%d delay<=%dms fail_rate=%.2f",
-            self.id, self.settings.worker_concurrency, self.settings.tenant_max_inflight,
+            self.id, self.concurrency, self.settings.tenant_max_inflight,
             self.settings.worker_max_attempts,
             self.settings.smtp_host, self.settings.smtp_port,
             self.settings.smtp_delay_ms, self.settings.smtp_fail_rate,
@@ -272,11 +289,12 @@ async def main() -> None:
         settings.redis_url, decode_responses=True, socket_timeout=IDLE_WAIT_SECONDS + 5
     )
     engine = make_engine(settings, settings.worker_db_pool_size)
+    sender = SmtpSender(settings)
     worker = Worker(
         settings=settings,
         redis=redis,
         sessions=async_sessionmaker(engine, expire_on_commit=False),
-        send=SmtpSender(settings),
+        send=sender,
     )
 
     loop = asyncio.get_running_loop()
@@ -286,6 +304,7 @@ async def main() -> None:
     try:
         await worker.run()
     finally:
+        await sender.aclose()
         await redis.aclose()
         await engine.dispose()
 

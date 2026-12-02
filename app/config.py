@@ -1,7 +1,7 @@
 from dataclasses import dataclass, replace
 from functools import lru_cache
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -29,9 +29,15 @@ class Settings(BaseSettings):
     postgres_port: int = 5432
 
     db_echo: bool = False
-    # Hard cap on connections per API process. Keep the total below Postgres's limit:
-    # API processes * DB_POOL_SIZE + workers * WORKER_DB_POOL_SIZE < max_connections.
-    db_pool_size: int = Field(default=12, ge=1)
+    # Database connections are capped per process. The API and every worker check at
+    # startup that API_PROCESSES * DB_POOL_SIZE + WORKER_REPLICAS * WORKER_DB_POOL_SIZE
+    # stays within DB_CONNECTION_BUDGET (Postgres allows 100, 3 reserved; 84 leaves room
+    # for psql, migrations and monitoring).
+    db_pool_size: int = Field(default=9, ge=1)  # per API process
+    worker_db_pool_size: int = Field(default=8, ge=1)  # per worker; also caps its concurrent jobs
+    api_processes: int = Field(default=1, ge=1)  # uvicorn --workers (docker compose passes it in)
+    worker_replicas: int = Field(default=1, ge=1)  # worker containers (docker compose passes it in)
+    db_connection_budget: int = Field(default=84, ge=1)
     # How long to wait for a free connection before answering 503.
     db_pool_timeout_seconds: float = Field(default=5, gt=0)
     db_connect_timeout_seconds: float = Field(default=5, gt=0)
@@ -78,6 +84,18 @@ class Settings(BaseSettings):
             limits = replace(limits, daily_email_quota=LOADTEST_DAILY_EMAIL_QUOTA)
         return limits
 
+    @model_validator(mode="after")
+    def _connections_fit_the_budget(self):
+        total = self.api_processes * self.db_pool_size + self.worker_replicas * self.worker_db_pool_size
+        if total > self.db_connection_budget:
+            raise ValueError(
+                f"database connections over budget: API_PROCESSES {self.api_processes} x DB_POOL_SIZE "
+                f"{self.db_pool_size} + WORKER_REPLICAS {self.worker_replicas} x WORKER_DB_POOL_SIZE "
+                f"{self.worker_db_pool_size} = {total} > DB_CONNECTION_BUDGET {self.db_connection_budget}. "
+                "Lower a pool size or the number of processes."
+            )
+        return self
+
     @field_validator("admin_token")
     @classmethod
     def _admin_token_long_enough(cls, value: SecretStr) -> SecretStr:
@@ -111,8 +129,6 @@ class WorkerSettings(Settings):
     smtp_fail_rate: float = Field(default=0.02, ge=0, le=1)
 
     worker_concurrency: int = Field(default=20, ge=1)
-    # Hard cap on database connections per worker; jobs wait for a free one.
-    worker_db_pool_size: int = Field(default=12, ge=1)
     # Bulkhead: max jobs of any single tenant in flight at once, across all workers.
     tenant_max_inflight: int = Field(default=5, ge=1)
     worker_max_attempts: int = Field(default=5, ge=1)
