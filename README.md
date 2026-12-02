@@ -118,7 +118,13 @@ the numbers in `.env` (`RATE_LIMIT_*`, `DAILY_EMAIL_QUOTA_*`).
 - **Reliable queue:** a claimed job sits in the worker's processing list until it
   is finished. If a worker crashes, its heartbeat expires (30s) and another worker
   puts its jobs back at the front of their tenants' queues.
-- **Concurrency:** up to `WORKER_CONCURRENCY` (default 20) sends at once.
+- **Concurrency:** up to `WORKER_CONCURRENCY` (default 20) sends at once, but never
+  more than `WORKER_DB_POOL_SIZE`: each running job holds a database connection.
+- **Cheap per email:** each worker keeps its SMTP connections open and reuses them,
+  builds messages with the lightweight compat32 email policy, and uses two prebuilt
+  SQL statements per job (lock and load, then record the result). About 6 ms of
+  CPU per email, down from about 9 ms. Measure it yourself with
+  `scripts/profile_worker.py` (see its docstring).
 - **Retries:** a failed send is retried after 1s, 2s, 4s, 8s (`WORKER_RETRY_BASE_SECONDS`,
   with jitter) using a Redis sorted set. After `WORKER_MAX_ATTEMPTS` (5) the
   notification is marked `failed` and moved to the dead-letter list.
@@ -131,7 +137,7 @@ the numbers in `.env` (`RATE_LIMIT_*`, `DAILY_EMAIL_QUOTA_*`).
 
 ```bash
 docker compose logs -f worker              # picked up / sent / retry / failed lines
-docker compose up -d --scale worker=3      # more workers share the same queue
+WORKER_REPLICAS=3 docker compose up -d     # more workers share the same queue
 ```
 
 ## Admin endpoints
@@ -184,7 +190,10 @@ make dev       # back to the normal dev setup
 ```
 
 Each target starts the stack with `docker-compose.loadtest.yml` (4 uvicorn
-processes without reload, 3 workers, `LOADTEST_MODE=true`) and runs one script.
+processes without reload, 6 workers, `LOADTEST_MODE=true`) and runs one script.
+Change the sizes with `API_PROCESSES` and `WORKER_REPLICAS`, for example
+`WORKER_REPLICAS=8 make load` (lower `WORKER_DB_POOL_SIZE` to stay in the
+connection budget).
 It waits for the queue to drain first (`DRAIN_TIMEOUT`, default 900 s). Seed first
 if `loadtests/keys.json` doesn't exist.
 
@@ -223,9 +232,11 @@ in-flight cap, and backpressure (see [The email worker](#the-email-worker)).
 
 - **Database connections** are capped per process (`DB_POOL_SIZE`,
   `WORKER_DB_POOL_SIZE`). When all are busy, requests wait up to
-  `DB_POOL_TIMEOUT_SECONDS`, then get `503` with `Retry-After`. The caps are per
-  process, so if you add API processes or workers, keep
-  `API processes * DB_POOL_SIZE + workers * WORKER_DB_POOL_SIZE` below 97.
+  `DB_POOL_TIMEOUT_SECONDS`, then get `503` with `Retry-After`. The API and every
+  worker refuse to start unless
+  `API_PROCESSES * DB_POOL_SIZE + WORKER_REPLICAS * WORKER_DB_POOL_SIZE` is at most
+  `DB_CONNECTION_BUDGET` (84). Docker Compose passes the real process counts in, so
+  scale with `WORKER_REPLICAS`, not `--scale`.
 - **Request timeout:** `504` after `REQUEST_TIMEOUT_SECONDS` (`/admin`:
   `ADMIN_REQUEST_TIMEOUT_SECONDS`). The work isn't cancelled, so a timed-out send may
   still be accepted; retry it with the same `Idempotency-Key`. Database statements
@@ -246,3 +257,19 @@ and are skipped if Postgres isn't reachable.
 docker compose down        # stop containers, keep data
 docker compose down -v     # stop and delete the database volume
 ```
+
+
+
+
+
+
+## Bugs Found Through Load Testing
+
+Load testing with k6 surfaced real problems. Each one was measured, fixed, and re-measured. Full details: [docs/Bug_Log.md](docs/Bug_Log.md).
+
+| Problem | Fix | Before | After |
+| --- | --- | --- | --- |
+| One tenant's flood delayed everyone's email (noisy neighbor) | Per-tenant queues, round-robin scheduling, per-tenant in-flight cap, backpressure | Quiet tenants' p95 delivery: 320 s | 81 to 105 ms |
+| Postgres ran out of connections under stress | Capped connection pools under Postgres's limit, with a short wait and 503 instead of failing | 1,071 500 errors | 0 |
+| Workers maxed out at 100% CPU | Profiled with cProfile; reused SMTP connections, lighter message building, prebuilt SQL; scaled to 6 workers | 9.25 ms CPU per email, about 155 emails/s | 6.2 ms per email, about 265 emails/s |
+| Requests could hang indefinitely | Request and database statement timeouts | Longest request 5 min 44 s (mostly a host pause) | 3.44 s |

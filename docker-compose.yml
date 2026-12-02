@@ -10,6 +10,10 @@ services:
     command: >
       sh -c "alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    environment:
+      # For the connection budget check (see DB_CONNECTION_BUDGET in .env.example).
+      API_PROCESSES: 1
+      WORKER_REPLICAS: ${WORKER_REPLICAS:-1}
     healthcheck:
       # Healthy once migrations have run and the API answers (the worker waits for this).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
@@ -29,6 +33,13 @@ services:
     # Same image as the api, different command. Exec form so the worker is PID 1
     # and receives SIGTERM directly for a graceful shutdown.
     command: ["python", "-m", "worker.main"]
+    # How many workers: WORKER_REPLICAS in .env or the shell (not --scale, so the
+    # connection budget check knows the real number).
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}
+    environment:
+      API_PROCESSES: 1
+      WORKER_REPLICAS: ${WORKER_REPLICAS:-1}
     volumes:
       - .:/app
     # Time to finish in-flight jobs before Docker force-kills it.

@@ -1,19 +1,29 @@
 # Load-test override. The Makefile targets use it:
 #   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d
 # Back to the normal dev setup: make dev
+#
+# Sizes: API_PROCESSES (default 4) and WORKER_REPLICAS (default 6), from .env or the
+# shell, e.g. `WORKER_REPLICAS=8 make load`. Each process checks at startup that
+#   API_PROCESSES * DB_POOL_SIZE + WORKER_REPLICAS * WORKER_DB_POOL_SIZE <= DB_CONNECTION_BUDGET
+# (defaults: 4 * 9 + 6 * 8 = 84).
 services:
   api:
-    # No --reload, 4 processes. Migrations run once, before the processes start.
+    # No --reload. Migrations run once, before the processes start.
     command: >
       sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_PROCESSES:-4}"
     environment:
       # Measure the system, not the daily quota (overrides .env; rate limits still apply).
       LOADTEST_MODE: "true"
+      API_PROCESSES: ${API_PROCESSES:-4}
+      WORKER_REPLICAS: ${WORKER_REPLICAS:-6}
 
   worker:
     deploy:
-      replicas: 3
+      replicas: ${WORKER_REPLICAS:-6}
+    environment:
+      API_PROCESSES: ${API_PROCESSES:-4}
+      WORKER_REPLICAS: ${WORKER_REPLICAS:-6}
 
   k6:
     environment:

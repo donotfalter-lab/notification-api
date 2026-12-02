@@ -27,15 +27,15 @@ POSTGRES_USABLE_CONNECTIONS = 100 - 3  # default max_connections minus superuser
 
 def test_default_pools_fit_under_the_postgres_limit_in_the_load_test_setup():
     services = yaml.safe_load((ROOT / "docker-compose.loadtest.yml").read_text())["services"]
-    api_processes = int(re.search(r"--workers (\d+)", services["api"]["command"]).group(1))
-    workers = services["worker"]["deploy"]["replicas"]
+    default = lambda expr: int(re.search(r"\$\{%s:-(\d+)\}" % expr, str(services)).group(1))  # noqa: E731
+    api_processes, workers = default("API_PROCESSES"), default("WORKER_REPLICAS")
 
     total = (
         api_processes * Settings.model_fields["db_pool_size"].default
         + workers * WorkerSettings.model_fields["worker_db_pool_size"].default
     )
 
-    assert total <= POSTGRES_USABLE_CONNECTIONS - 10  # room for migrations, psql, scripts
+    assert total <= Settings.model_fields["db_connection_budget"].default <= POSTGRES_USABLE_CONNECTIONS - 10
 
 
 def test_pool_never_grows_past_its_size_and_callers_wait_for_a_connection(test_engine):
