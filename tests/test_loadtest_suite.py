@@ -22,7 +22,17 @@ def test_thresholds():
     assert "http_req_duration: ['p(95)<200', 'p(99)<500']" in source
     assert "http_req_failed: ['rate<0.01']" in source
     assert "checks: ['rate>0.99']" in source
-    assert "expectedStatuses(200, 202, 429)" in source
+    assert "expectedStatuses(200, 202, 429, 503)" in source
+
+
+def test_backpressure_is_expected_and_tracked_like_rate_limiting():
+    config = (ROOT / "loadtests" / "lib" / "config.js").read_text()
+    journey = (ROOT / "loadtests" / "lib" / "journey.js").read_text()
+    assert "new Rate('backpressure')" in config and "new Rate('rate_limited')" in config
+    # Only a 503 that carries Retry-After counts as backpressure (and passes its check).
+    assert "res.status === 503 && !!res.headers['Retry-After']" in journey
+    assert "backpressure.add(isBackpressure, tags)" in journey
+    assert "|| isBackpressure" in journey
 
 
 def test_compose_override_scales_api_and_workers_without_reload():
