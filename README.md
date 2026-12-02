@@ -257,3 +257,19 @@ and are skipped if Postgres isn't reachable.
 docker compose down        # stop containers, keep data
 docker compose down -v     # stop and delete the database volume
 ```
+
+
+
+
+
+
+## Bugs Found Through Load Testing
+
+Load testing with k6 surfaced real problems. Each one was measured, fixed, and re-measured. Full details: [docs/Bug_Log.md](docs/Bug_Log.md).
+
+| Problem | Fix | Before | After |
+| --- | --- | --- | --- |
+| One tenant's flood delayed everyone's email (noisy neighbor) | Per-tenant queues, round-robin scheduling, per-tenant in-flight cap, backpressure | Quiet tenants' p95 delivery: 320 s | 81 to 105 ms |
+| Postgres ran out of connections under stress | Capped connection pools under Postgres's limit, with a short wait and 503 instead of failing | 1,071 500 errors | 0 |
+| Workers maxed out at 100% CPU | Profiled with cProfile; reused SMTP connections, lighter message building, prebuilt SQL; scaled to 6 workers | 9.25 ms CPU per email, about 155 emails/s | 6.2 ms per email, about 265 emails/s |
+| Requests could hang indefinitely | Request and database statement timeouts | Longest request 5 min 44 s (mostly a host pause) | 3.44 s |
