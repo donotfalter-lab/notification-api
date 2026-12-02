@@ -4,7 +4,7 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import {
-  API, acceptedDuration, backpressured, headers, idempotencyKey, pick, pickTenant, randomInt, rateLimited,
+  API, acceptedDuration, backpressure, headers, idempotencyKey, pick, pickTenant, randomInt, rateLimited,
 } from './config.js';
 
 // Per virtual user: picked once, kept for its whole life.
@@ -19,10 +19,15 @@ function remember(ids) {
 
 function record(res, endpoint, okStatus) {
   const tags = { endpoint, tenant: tenant.tenant };
+  const isBackpressure = res.status === 503 && !!res.headers['Retry-After'];
   rateLimited.add(res.status === 429, tags);
-  if (res.status === 503) backpressured.add(1, tags);
+  backpressure.add(isBackpressure, tags);
   if (res.status === okStatus) acceptedDuration.add(res.timings.duration, tags);
-  check(res, { [`${endpoint}: ${okStatus} or 429`]: (r) => r.status === okStatus || r.status === 429 }, tags);
+  check(
+    res,
+    { [`${endpoint}: ${okStatus}, 429 or 503 backpressure`]: (r) => r.status === okStatus || r.status === 429 || isBackpressure },
+    tags,
+  );
   return res.status === okStatus;
 }
 

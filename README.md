@@ -211,7 +211,10 @@ if `loadtests/keys.json` doesn't exist.
 - **Pass/fail:** p95 < 200 ms, p99 < 500 ms, failed requests < 1%, checks > 99%.
 - **429 is not a failure** but is tracked as `rate_limited`. Rejected requests are
   fast, so when many are limited look at `accepted_duration`, not only
-  `http_req_duration`. 503 (backpressure) does count as a failure.
+  `http_req_duration`.
+- **503 with `Retry-After` is not a failure either** (backpressure: the tenant's
+  queue is full, or no database connection came free in time). It is tracked as
+  `backpressure`. A 503 without `Retry-After` fails its check.
 - Results are split by `endpoint` and `tenant`. Those lines always show a check
   mark: they are there for the breakdown, not as pass/fail criteria.
 

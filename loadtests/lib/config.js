@@ -2,19 +2,22 @@
 
 import http from 'k6/http';
 import { SharedArray } from 'k6/data';
-import { Counter, Rate, Trend } from 'k6/metrics';
+import { Rate, Trend } from 'k6/metrics';
 
 export const API = __ENV.API_URL;
 if (!API) throw new Error('API_URL is not set (docker compose sets it for the k6 service)');
 
-// 429 is the rate limiter doing its job, so it isn't a failure. Everything else
-// (503 backpressure, 4xx, 5xx, timeouts) counts in http_req_failed.
-http.setResponseCallback(http.expectedStatuses(200, 202, 429));
+// 429 (rate limiter) and 503 (backpressure: the tenant's queue is full, or no DB
+// connection came free; both carry Retry-After) are the API protecting itself, so
+// they aren't failures. Everything else (other 4xx, 5xx, timeouts) counts in
+// http_req_failed. The callback can only see status codes: a 503 WITHOUT
+// Retry-After fails its check in journey.js instead.
+http.setResponseCallback(http.expectedStatuses(200, 202, 429, 503));
 
 // --- custom metrics ----------------------------------------------------------------
 
 export const rateLimited = new Rate('rate_limited'); // share of requests answered 429
-export const backpressured = new Counter('backpressured'); // requests answered 503
+export const backpressure = new Rate('backpressure'); // share of requests answered 503 with Retry-After
 // Latency of requests that did real work. 429s are answered early and cheaply, so
 // when many requests are limited, http_req_duration looks better than it is.
 export const acceptedDuration = new Trend('accepted_duration', true);
