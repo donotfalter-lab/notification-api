@@ -10,10 +10,12 @@ from sqlalchemy import (
     MetaData,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Predictable constraint names so Alembic migrations stay stable.
@@ -132,4 +134,37 @@ class Notification(Base):
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
+    )
+
+
+class NotificationBatch(Base):
+    """One batch request sent with an Idempotency-Key, so a retry returns it again.
+
+    `processing` while the first request works on it; `completed` once its
+    notifications are committed (in the same transaction). `claimed_at` is when the
+    current owner claimed it: a `processing` claim older than
+    BATCH_IDEMPOTENCY_STALE_SECONDS belongs to a request that died, and may be taken
+    over. `notification_ids` has no foreign key, so deleting notifications doesn't
+    touch this row: code that deletes a batch's notifications deletes the batch too.
+    """
+
+    __tablename__ = "notification_batches"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    tenant_id: Mapped[uuid.UUID] = _tenant_fk()
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)  # sha256 of the request body
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="processing")
+    notification_ids: Mapped[list[uuid.UUID] | None] = mapped_column(ARRAY(Uuid))
+    created_at: Mapped[datetime] = _created_at()
+    claimed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        # Per tenant: tenant A's key never collides with tenant B's. Also what makes two
+        # identical requests arriving together create one batch, not two.
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_notification_batches_tenant_id_idempotency_key"),
+        CheckConstraint("status IN ('processing', 'completed')", name="status"),
     )

@@ -92,7 +92,16 @@ def test_every_load_test_starts_from_an_empty_notifications_table():
     assert re.search(r"^noisy: reset-data$", makefile, re.M)
     assert re.search(r"^reset-data: drain$", makefile, re.M)  # never truncate under queued jobs
     recipe = makefile.split("reset-data: drain", 1)[1].split("\n\n", 1)[0]
-    assert '"TRUNCATE notifications"' in recipe  # only notifications: tenants, customers, keys stay
+    assert '"TRUNCATE notifications, notification_batches"' in recipe  # tenants, customers, keys stay
     assert "TRUNCATE tenants" not in recipe and "customers" not in recipe.split("echo")[0]
     assert "restart mailpit" in recipe
     assert "KEEP_DATA" in recipe
+
+
+def test_k6_sends_a_unique_idempotency_key_with_every_send_and_batch():
+    journey = (ROOT / "loadtests" / "lib" / "journey.js").read_text()
+    assert "params('send', 'POST /v1/notifications', idempotencyKey())" in journey
+    assert "params('batch', 'POST /v1/notifications/batch', idempotencyKey())" in journey
+    config = (ROOT / "loadtests" / "lib" / "config.js").read_text()
+    # Time, virtual user, iteration and a random part: never repeats, even across runs.
+    assert "return `k6-${Date.now()}-${__VU}-${__ITER}-${Math.random().toString(36).slice(2, 10)}`;" in config
