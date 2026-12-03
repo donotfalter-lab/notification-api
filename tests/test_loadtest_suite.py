@@ -84,3 +84,15 @@ def test_dashboard_has_every_row():
                    "email_delivery_latency_seconds_bucket", "job_duration_seconds_bucket",
                    "pg_stat_activity_count", "redis_memory_used_bytes", "k6_vus", "k6_http_req_duration_p95"):
         assert metric in exprs, metric
+
+
+def test_every_load_test_starts_from_an_empty_notifications_table():
+    makefile = (ROOT / "Makefile").read_text()
+    assert re.search(r"^\$\(TESTS\): reset-data$", makefile, re.M)
+    assert re.search(r"^noisy: reset-data$", makefile, re.M)
+    assert re.search(r"^reset-data: drain$", makefile, re.M)  # never truncate under queued jobs
+    recipe = makefile.split("reset-data: drain", 1)[1].split("\n\n", 1)[0]
+    assert '"TRUNCATE notifications"' in recipe  # only notifications: tenants, customers, keys stay
+    assert "TRUNCATE tenants" not in recipe and "customers" not in recipe.split("echo")[0]
+    assert "restart mailpit" in recipe
+    assert "KEEP_DATA" in recipe
