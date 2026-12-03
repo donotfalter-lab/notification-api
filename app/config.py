@@ -75,6 +75,14 @@ class Settings(BaseSettings):
     tenant_max_queue: int = Field(default=20_000, ge=1)
     tenant_backpressure_retry_after_seconds: int = Field(default=5, ge=1)
 
+    # Idempotency-Key on POST /v1/notifications/batch. A repeat of a batch that is still
+    # being processed waits up to this long for it, then gets 409...
+    batch_idempotency_wait_seconds: float = Field(default=2, ge=0)
+    # ...and a claim still "processing" after this long belongs to a request that died
+    # before creating anything, so a retry may take it over. Must be well above
+    # REQUEST_TIMEOUT_SECONDS (the work behind a 504 is still running).
+    batch_idempotency_stale_seconds: float = Field(default=60, gt=0)
+
     # Load testing: every plan's daily email quota becomes LOADTEST_DAILY_EMAIL_QUOTA,
     # so load tests measure the queue, not the quota. Rate limits still apply.
     loadtest_mode: bool = False

@@ -17,7 +17,7 @@ Every bug found while building and load testing this notification API: what happ
 | 9 | Quota tests failed when `LOADTEST_MODE=true` | Load-test mode raises daily quotas, which the tests did not expect | Tests always assume normal quotas | Full test suite passes | Fixed |
 | 10 | Queue stats showed `workers: 0` while workers were running | Not a code bug: the test ran right after the host had been idle, so worker heartbeats had expired | None needed; wait for workers to check in after the host wakes | Every later run shows `workers: 3` | Resolved |
 | 11 | Normal load test (100 users) gets 503 backpressure | Per-tenant cap: 5 jobs in flight x about 68 ms per job = about 74 emails/s per tenant, while the two largest tenants send more | Burst scheduling tried and shelved (it slowed quiet tenants); workers made faster and scaled to 6 | 907 refused (3.0%) before; 842 refused (2.85%) after; load p95 171 ms (within threshold) | Open: tuning `TENANT_MAX_INFLIGHT` |
-| 12 | Batch endpoint ignores `Idempotency-Key` | The batch endpoint does not support the header yet | Not fixed yet | A retried batch could send duplicates | Open |
+| 12 | Batch endpoint ignores `Idempotency-Key` | The batch endpoint did not support the header, so a retried batch (for example after a 504) created and sent every email again | Per-tenant key stored with a unique constraint; a repeat returns the original batch (same ids), a different body gets 422, a request still in progress gets 409 with Retry-After, and the rows and the key's "completed" state commit together | A retried batch creates no new rows and sends nothing twice; two simultaneous identical requests create one batch | Fixed |
 
 ## Local setup issues
 

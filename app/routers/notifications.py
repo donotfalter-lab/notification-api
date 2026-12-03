@@ -18,7 +18,7 @@ from app.schemas import (
 from app.services import notifications as notification_service
 from app.services.api_keys import CurrentTenant
 from app.services.limits import check_backpressure, reserve_email_quota
-from app.services.notifications import QueueUnavailable, UnknownCustomers
+from app.services.notifications import BatchInProgress, IdempotencyKeyReused, QueueUnavailable, UnknownCustomers
 
 router = APIRouter(
     prefix="/v1/notifications", tags=["notifications"], dependencies=[Depends(enforce_rate_limit)]
@@ -37,6 +37,23 @@ def _queue_unavailable() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="Queue unavailable, notification not accepted. Retry later.",
+    )
+
+
+def _key_reused() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="This Idempotency-Key was already used with a different request body. "
+        "Use a new key for a different batch.",
+    )
+
+
+def _batch_in_progress() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="A batch with this Idempotency-Key is still being processed. Retry shortly "
+        "with the same key to get its result; it will not be created twice.",
+        headers={"Retry-After": "1"},
     )
 
 
@@ -92,28 +109,68 @@ async def create_notification(
     return NotificationAccepted(id=accepted.id, status=accepted.status)
 
 
-@router.post("/batch", response_model=NotificationBatchAccepted, status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "/batch",
+    response_model=NotificationBatchAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        409: {"description": "A request with this Idempotency-Key is still being processed. Retry shortly."},
+        422: {"description": "Unknown customer, or Idempotency-Key reused with a different body."},
+    },
+)
 async def create_notification_batch(
     body: NotificationBatchCreate,
+    response: Response,
+    idempotency_key: str | None = Header(
+        default=None,
+        alias="Idempotency-Key",
+        min_length=1,
+        max_length=255,
+        description="Repeat a batch with the same key (and the same body) to get the original batch back.",
+    ),
     tenant: CurrentTenant = Depends(get_current_tenant),
     session: AsyncSession = Depends(get_session),
     redis: Redis = Depends(get_redis),
 ):
-    await _backpressure(redis, tenant, len(body.notifications))
-    # Every email in the batch counts; the whole batch is rejected if it doesn't fit.
-    quota = await reserve_email_quota(
-        redis, tenant.id, get_settings().plan_limits(tenant.plan), len(body.notifications)
-    )
+    claim = None
+    if idempotency_key:
+        settings = get_settings()
+        try:
+            claimed = await notification_service.claim_batch(
+                session, tenant.id, idempotency_key, notification_service.batch_request_hash(body),
+                wait_seconds=settings.batch_idempotency_wait_seconds,
+                stale_seconds=settings.batch_idempotency_stale_seconds,
+            )
+        except IdempotencyKeyReused:
+            raise _key_reused()
+        except BatchInProgress:
+            raise _batch_in_progress()
+        if isinstance(claimed, list):  # a repeat: the earlier batch, nothing new is created or counted
+            response.headers["Idempotent-Replayed"] = "true"
+            return NotificationBatchAccepted(items=[NotificationAccepted(id=a.id, status=a.status) for a in claimed])
+        claim = claimed
+
+    quota = None
     try:
-        accepted = await notification_service.create_batch(session, redis, tenant.id, body.notifications)
-    except UnknownCustomers as exc:
-        await quota.refund()
-        raise _unknown_customers(exc)
-    except QueueUnavailable:
-        await quota.refund()
-        raise _queue_unavailable()
-    except BaseException:
-        await quota.refund()
+        await _backpressure(redis, tenant, len(body.notifications))
+        # Every email in the batch counts; the whole batch is rejected if it doesn't fit.
+        quota = await reserve_email_quota(
+            redis, tenant.id, get_settings().plan_limits(tenant.plan), len(body.notifications)
+        )
+        accepted = await notification_service.create_batch(
+            session, redis, tenant.id, body.notifications, claim=claim
+        )
+    except BaseException as exc:
+        if quota is not None:
+            await quota.refund()
+        if claim is not None:  # free the key, so a retry isn't stuck behind a failed attempt
+            await notification_service.release_batch_claim(session, claim)
+        if isinstance(exc, UnknownCustomers):
+            raise _unknown_customers(exc)
+        if isinstance(exc, QueueUnavailable):
+            raise _queue_unavailable()
+        if isinstance(exc, BatchInProgress):
+            raise _batch_in_progress()
         raise
     return NotificationBatchAccepted(
         items=[NotificationAccepted(id=a.id, status=a.status) for a in accepted]

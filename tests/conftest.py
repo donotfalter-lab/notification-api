@@ -165,7 +165,7 @@ class Api:
 def api(client, test_engine) -> Api:
     async def truncate():
         async with test_engine.begin() as conn:
-            await conn.execute(text("TRUNCATE tenants, api_keys, customers, notifications CASCADE"))
+            await conn.execute(text("TRUNCATE tenants, api_keys, customers, notifications, notification_batches CASCADE"))
 
     asyncio.run(truncate())
 

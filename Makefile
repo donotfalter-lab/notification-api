@@ -39,11 +39,11 @@ drain: up
 # for the same reason.
 reset-data: drain
 	@if [ -n "$(KEEP_DATA)" ]; then echo "KEEP_DATA is set: keeping notifications"; else \
-	  $(COMPOSE) exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -qc "TRUNCATE notifications"' && \
+	  $(COMPOSE) exec -T postgres sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -qc "TRUNCATE notifications, notification_batches"' && \
 	  $(COMPOSE) exec -T redis redis-cli DEL notifications:dead > /dev/null && \
 	  $(COMPOSE) restart mailpit && \
 	  $(COMPOSE) up -d --wait mailpit && \
-	  echo "reset-data: notifications and Mailpit emptied (tenants, customers, API keys kept)"; fi
+	  echo "reset-data: notifications, batches and Mailpit emptied (tenants, customers, API keys kept)"; fi
 
 dev:
 	docker compose up -d --wait api worker $(OBSERVABILITY)

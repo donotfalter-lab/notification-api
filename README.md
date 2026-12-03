@@ -75,7 +75,21 @@ Requires Docker with Docker Compose.
 
 - **Idempotency:** send an `Idempotency-Key` header and repeating the request
   (same key, same tenant) returns the original notification instead of creating
-  a duplicate. The repeat response carries `Idempotent-Replayed: true`.
+  a duplicate. The repeat response carries `Idempotent-Replayed: true`. Keys are per
+  tenant, so two tenants can use the same key.
+- **Batch idempotency:** the batch endpoint takes `Idempotency-Key` too. A repeat
+  returns the same notification ids in the same order, each with its current status,
+  and creates nothing, queues nothing and uses no quota. Two identical requests at
+  the same moment create one batch: the second waits briefly for the first and gets
+  its result. Also:
+  - the same key with a different body: `422`;
+  - the first request still working (for example behind a `504`): `409` with
+    `Retry-After`. Retry with the same key;
+  - a first request that failed (unknown customer, `429`, `503`) doesn't use up
+    the key.
+
+  Batch keys and single-send keys are separate: the same key can be used once for
+  each. Settings: `BATCH_IDEMPOTENCY_WAIT_SECONDS`, `BATCH_IDEMPOTENCY_STALE_SECONDS`.
 - The customer must belong to your tenant, otherwise `422 Customer not found`.
 - If Redis is down, the API answers `503` and saves nothing, so retrying is safe.
 - **Backpressure:** if a tenant already has more than `TENANT_MAX_QUEUE` (default
