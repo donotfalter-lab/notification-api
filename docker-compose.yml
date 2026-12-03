@@ -7,13 +7,18 @@ services:
     # Dev mode: mount the source and auto-reload on changes.
     volumes:
       - .:/app
+    # The Prometheus multiprocess directory is emptied before uvicorn starts, so
+    # counters from an earlier run don't carry over.
     command: >
-      sh -c "alembic upgrade head &&
+      sh -c "rm -rf $$PROMETHEUS_MULTIPROC_DIR && mkdir -p $$PROMETHEUS_MULTIPROC_DIR &&
+             alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     environment:
       # For the connection budget check (see DB_CONNECTION_BUDGET in .env.example).
       API_PROCESSES: 1
       WORKER_REPLICAS: ${WORKER_REPLICAS:-1}
+      # Where every uvicorn process writes its metrics; GET /metrics adds them up.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus
     healthcheck:
       # Healthy once migrations have run and the API answers (the worker waits for this).
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
@@ -90,11 +95,98 @@ services:
 
       # Only this one secret (read from .env): used to fetch delivery stats at the end.
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+      # Results also go to Prometheus (the Makefile adds -o experimental-prometheus-rw).
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(95),p(99),avg
     volumes:
       - ./loadtests:/loadtests
     depends_on:
       api:
         condition: service_healthy
+      prometheus:
+        condition: service_started
+
+  # --- observability -------------------------------------------------------------
+  # Prometheus http://localhost:9090 (targets, alerts), Grafana http://localhost:3000.
+  # Config lives in observability/.
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-remote-write-receiver  # k6 pushes its results here
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/notification-api.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  redis_exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # Holds one database connection (counted by DB_EXPORTER_CONNECTIONS in the
+  # startup connection-budget check).
+  postgres_exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # CPU and memory per container, read straight from the cgroups. On this Docker
+  # setup (containerd image store) cAdvisor can't read containers through the Docker
+  # socket, so it isn't given one: series are labelled by cgroup id only, and
+  # container_labels below maps ids to compose service names.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.52.1
+    privileged: true
+    devices:
+      - /dev/kmsg
+    command:
+      - --docker_only=true
+      - --raw_cgroup_prefix_whitelist=/system.slice/docker-
+      - --housekeeping_interval=5s
+      - --allow_dynamic_housekeeping=false
+      - --enable_metrics=cpu,memory
+    volumes:
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /dev/disk/:/dev/disk:ro
+
+  container_labels:
+    image: python:3.12-alpine
+    command: ["python", "/container_labels.py"]
+    volumes:
+      - ./observability/container_labels.py:/container_labels.py:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # reads the container list only
 
 volumes:
   postgres_data:
+  prometheus_data:
+  grafana_data:

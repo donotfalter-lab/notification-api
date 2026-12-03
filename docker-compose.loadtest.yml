@@ -10,7 +10,8 @@ services:
   api:
     # No --reload. Migrations run once, before the processes start.
     command: >
-      sh -c "alembic upgrade head &&
+      sh -c "rm -rf $$PROMETHEUS_MULTIPROC_DIR && mkdir -p $$PROMETHEUS_MULTIPROC_DIR &&
+             alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${API_PROCESSES:-4}"
     environment:
       # Measure the system, not the daily quota (overrides .env; rate limits still apply).

@@ -1,0 +1,41 @@
+# Prometheus: scrapes everything every 5 s. Also receives k6 results through
+# remote write (started with --web.enable-remote-write-receiver).
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # The API: one container, its uvicorn processes summed by multiprocess mode.
+  - job_name: api
+    static_configs:
+      - targets: ["api:8000"]
+
+  # Every worker replica: Docker's DNS returns one A record per container of the
+  # `worker` service, so scaling with WORKER_REPLICAS needs no config change.
+  - job_name: worker
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9100
+        refresh_interval: 10s
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis_exporter:9121"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres_exporter:9187"]
+
+  # CPU and memory per container (labelled by cgroup id only, see container_labels).
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  # cgroup id -> compose service name (observability/container_labels.py).
+  - job_name: container_labels
+    static_configs:
+      - targets: ["container_labels:9101"]

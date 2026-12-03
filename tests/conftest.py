@@ -1,7 +1,13 @@
 import asyncio
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass
+
+# Metrics run in multiprocess mode, like the real API, but in a fresh directory of
+# their own so tests never add to the running API's numbers. Must be set before
+# prometheus_client is imported.
+os.environ["PROMETHEUS_MULTIPROC_DIR"] = tempfile.mkdtemp(prefix="prometheus-tests-")
 
 # Settings are required env vars; give tests harmless values before the app imports.
 # Inside docker compose the real values from .env are used instead.

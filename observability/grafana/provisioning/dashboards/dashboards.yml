@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: notification-api
+    folder: ""
+    type: file
+    allowUiUpdates: true  # edits in the UI work, but are lost on restart: export them to the JSON file
+    options:
+      path: /var/lib/grafana/dashboards

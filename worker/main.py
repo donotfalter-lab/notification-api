@@ -11,6 +11,7 @@ Run:  python -m worker.main   (docker compose runs this as the `worker` service)
   WORKER_MAX_ATTEMPTS the notification is marked failed and dead-lettered.
 - Heartbeats so other workers can recover its jobs if it crashes.
 - On SIGTERM/SIGINT: stops claiming, finishes in-flight jobs, then exits.
+- Prometheus metrics on WORKER_METRICS_PORT (see worker/metrics.py).
 """
 
 import asyncio
@@ -23,6 +24,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 
+from prometheus_client import start_http_server
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import bindparam, select, update
@@ -31,8 +33,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import WorkerSettings, get_worker_settings
 from app.db import make_engine
-from app.models import Customer, Notification
+from app.models import Customer, Notification, Tenant
 from app.services import queue
+from worker import metrics
 from worker.email import Sender, SmtpSender, render_body
 
 logger = logging.getLogger("worker")
@@ -50,9 +53,11 @@ CRASH_RETRY_SECONDS = 5  # retry delay after an unexpected (non-send) error
 LOAD_JOB = (
     select(
         Notification.tenant_id, Notification.status, Notification.attempts,
-        Notification.subject, Notification.body, Customer.email, Customer.name,
+        Notification.subject, Notification.body, Notification.created_at,
+        Customer.email, Customer.name, Tenant.name.label("tenant_name"),
     )
     .join(Customer, Customer.id == Notification.customer_id)
+    .join(Tenant, Tenant.id == Notification.tenant_id)
     .where(Notification.id == bindparam("p_id"))
     .with_for_update(of=Notification, skip_locked=True)
 )
@@ -100,6 +105,13 @@ class Worker:
         return delay * random.uniform(0.8, 1.2)
 
     async def process(self, entry: str) -> None:
+        started = time.perf_counter()
+        try:
+            await self._process(entry)
+        finally:
+            metrics.JOB_DURATION.observe(time.perf_counter() - started)
+
+    async def _process(self, entry: str) -> None:
         _, job_id = queue.parse_entry(entry)
         try:
             notification_id = uuid.UUID(job_id)
@@ -121,14 +133,17 @@ class Worker:
             else:
                 attempt = row.attempts + 1
                 outcome, error = await self._attempt(notification_id, row, attempt)
+                sent_at = datetime.now(UTC) if outcome == "sent" else None
                 await db.execute(RECORD_ATTEMPT, {
                     "p_id": notification_id,
                     "p_attempts": attempt,
                     "p_last_error": error,
                     "p_status": {"sent": "sent", "dead": "failed"}.get(outcome, "queued"),
-                    "p_sent_at": datetime.now(UTC) if outcome == "sent" else None,
+                    "p_sent_at": sent_at,
                 })
         # Committed. Only now update Redis, so a crash in between just re-runs the job.
+        if outcome != "skip":
+            self._record_metrics(row, outcome, sent_at)
 
         if outcome in ("skip", "sent"):
             await queue.ack(self.redis, self.id, entry)
@@ -145,6 +160,15 @@ class Worker:
                 "job=%s failed: giving up after %d attempts (%s); moved to dead-letter",
                 job_id, attempt, error,
             )
+
+    @staticmethod
+    def _record_metrics(row, outcome: str, sent_at: datetime | None) -> None:
+        result = {"dead": "failed"}.get(outcome, outcome)  # sent | retry | failed
+        metrics.EMAILS_SENT.labels(row.tenant_name, result).inc()
+        if outcome == "retry":
+            metrics.EMAIL_RETRIES.inc()
+        if sent_at is not None:
+            metrics.DELIVERY_LATENCY.labels(row.tenant_name).observe((sent_at - row.created_at).total_seconds())
 
     async def _attempt(self, notification_id: uuid.UUID, row, attempt: int) -> tuple[str, str | None]:
         """Send once. Returns (outcome, last_error): sent, retry or dead."""
@@ -231,6 +255,15 @@ class Worker:
                 logger.error("error during heartbeat: %s", exc)
             await self._sleep(HEARTBEAT_INTERVAL_SECONDS)
 
+    async def report_queue_metrics(self) -> None:
+        tenants = metrics.TenantNames(self.sessions)
+        while not self.stopping.is_set():
+            try:
+                await metrics.refresh_queue_gauges(self.redis, tenants)
+            except (RedisError, SQLAlchemyError, OSError) as exc:
+                logger.error("error while reading queue metrics: %s", exc)
+            await self._sleep(metrics.QUEUE_METRICS_INTERVAL_SECONDS)
+
     async def _migrate_legacy(self, include_delayed: bool) -> None:
         async with self.sessions() as session:
             moved = await queue.migrate_legacy(session, self.redis, include_delayed=include_delayed)
@@ -258,6 +291,7 @@ class Worker:
         background = [
             asyncio.create_task(self.promote_delayed()),
             asyncio.create_task(self.heartbeat_and_reap()),
+            asyncio.create_task(self.report_queue_metrics()),
         ]
         await self.consume()  # returns once stopping is set
 
@@ -282,6 +316,7 @@ class Worker:
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     settings = get_worker_settings()
+    start_http_server(settings.worker_metrics_port)  # GET :9100/metrics, in a background thread
 
     # Separate client from the API's: waiting for work blocks (BLPOP), so the socket
     # timeout must be longer than the idle wait.
