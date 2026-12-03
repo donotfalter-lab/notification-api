@@ -6,6 +6,105 @@ Built with FastAPI, async SQLAlchemy (PostgreSQL), and Redis as a queue. A backg
 worker delivers email; Mailpit catches it locally. Metrics go to Prometheus and
 Grafana, and load tests use k6. Everything runs with Docker Compose.
 
+## Results
+
+All numbers below come from k6, Prometheus and Grafana runs on one laptop (WSL2, 12 cores) with every service in Docker Compose. Load tests ran in load-test mode: 4 API processes and 6 worker replicas.
+
+> **About the test machine:** identical runs on this laptop vary by up to 2x (p95 between about 180 and 390 ms for the same code), depending on heat and what Windows is doing. To keep comparisons fair, every load test starts from an emptied notifications table (`make reset-data`), and each experiment was run more than once. Small differences between runs should not be read as code changes.
+
+### Noisy neighbor protection (the headline result)
+
+One tenant (acme) sends 500 emails/s in batches while three quiet tenants send 2 emails/s each.
+
+| | Quiet tenants' p95 delivery time |
+| --- | --- |
+| Baseline (no noisy tenant) | 73 to 75 ms |
+| Before: one shared queue | **315 to 320 seconds** |
+| After: per-tenant queues, round robin, 5-in-flight cap, backpressure | **81 to 105 ms** |
+
+The fix: each tenant gets its own queue, workers take turns between tenants, no tenant can have more than 5 jobs in flight, and a tenant with more than 20,000 queued jobs gets `503 Retry-After` instead of growing the backlog for everyone.
+
+![Queue depth by tenant](docs/images/queue-depth.png)
+*acme's queue climbs to the 20,000 cap while the quiet tenants' queues stay near zero.*
+
+![Emails sent per second by tenant](docs/images/emails-per-tenant.png)
+*Fair scheduling under load: while all five tenants are busy, each gets about 60 emails/s. Once the free tenants are done, acme and globex each speed up to about 105 to 110 emails/s.*
+
+### Latest load test (`make load`, 100 virtual users, 8 minutes)
+
+| Metric | Result |
+| --- | --- |
+| Requests | 28,201 (58.6/s) |
+| Failed requests | **0** |
+| Checks passed | 100% |
+| Backpressure (503 Retry-After) | 1.60% (454) |
+| Rate limited (429) | 0.30% (85, all from the free tenant umbrella) |
+| Latency p50 / p95 / p99 | 49 / 528 / 809 ms |
+| p95 by endpoint | send 515 ms, batch 622 ms, status 343 ms |
+
+The p95 limit of 200 ms was not met on this run. Every endpoint slowed down together, including ones whose code had not changed, which points to the machine rather than one code path. Earlier runs of the same test ranged from 171 to 390 ms.
+
+### Where the bottleneck is
+
+Phase 7 added per-container CPU metrics to answer "which container runs out of CPU?" The answer: none of them.
+
+| Container | CPU cores (average during `make load`) |
+| --- | --- |
+| worker (6 replicas) | 3.35 (about 0.56 each, max 1.0 each) |
+| api (4 processes) | 1.67 |
+| postgres | 0.98 |
+| mailpit | 0.88 |
+| redis | 0.40 |
+| k6 | 0.24 |
+| monitoring (Prometheus, Grafana, exporters) | 0.06 |
+| **all containers** | **7.6 of 12** |
+
+![CPU by container](docs/images/cpu-by-container.png)
+*From a later session than the table: the end of a load test (until 13:51), then a noisy-neighbor run (13:52 to 13:58). No container comes near its limit.*
+
+The real limit is the per-tenant cap: 5 jobs in flight per tenant, and most of each job's time is spent **waiting**, not working. Breakdown of one job (measured on a slow run, so every number is somewhat inflated):
+
+| Phase | Mean | Share of job |
+| --- | --- | --- |
+| Database (pool, lock, update and commit) | 40 ms | 39% |
+| SMTP send to Mailpit | 29 ms | 28% |
+| Simulated provider delay (0 to 50 ms, on purpose) | 28 ms | 27% |
+| Redis | 6 ms | 5% |
+| **Whole job** | **103 ms** (p95 206 ms) | |
+
+An idle database round trip takes about 5 ms and an idle SMTP send about 4 ms, so most of each phase is waiting in line.
+
+![Job time by phase](docs/images/job-time-by-phase.png)
+*From a faster run than the table: here a whole job averages about 40 to 45 ms (db_record about 8 ms) instead of 103 ms, and the simulated provider delay is the biggest single part.*
+
+### Bugs found by load testing
+
+| Problem | Before | After |
+| --- | --- | --- |
+| Noisy neighbor delayed every tenant | 315 to 320 s quiet-tenant p95 | 81 to 105 ms |
+| Postgres ran out of connections | 1,071 errors (500) | 0 (connection budget of 84 under Postgres's 100, checked at startup) |
+| Some requests hung | up to 5 min 44 s | 3.44 s max (request and statement timeouts) |
+| Workers were CPU-bound | 9.25 ms CPU per email, about 155 emails/s | 6.2 ms per email, about 265 emails/s (reused SMTP connections, lighter email parsing, prebuilt SQL) |
+| Old test data slowed later tests | p95 224 ms with 738,000 old rows | 182 ms on an empty table (`make reset-data` now runs before every test) |
+| Retried batch requests could send every email twice | no Idempotency-Key support on batches | same key returns the original batch; verified exactly 3 emails for a batch of 3 sent twice |
+
+Full log, including local setup issues: [docs/Bug_Log.md](docs/Bug_Log.md)
+
+### Experiments that did not make the cut
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Raise the per-tenant cap from 5 to 8 | Backpressure 2.85% to 2.62%, but p95 171 to 285 ms and quiet tenants slower | Kept at 5 |
+| `synchronous_commit = off` for the worker | Commits 35% faster (19.5 to 12.6 ms), but job time and p95 gains were smaller than run-to-run variation | Removed (not worth the small risk of resent emails) |
+
+### Cost of monitoring
+
+Prometheus, Grafana, cadvisor and the exporters together used about **0.06 cores** on average during a load test, too little to measure against run-to-run variation.
+
+### Tests
+
+131 pytest tests pass, covering auth, tenant isolation, rate limits, quotas, fair queueing, backpressure, connection budgets, timeouts, metrics and batch idempotency (including a real two-requests-at-once race).
+
 ## Getting started
 
 Requires Docker with Docker Compose.
@@ -236,19 +335,6 @@ exist.
 - Results are split by `endpoint` and `tenant`. Those lines always show a check
   mark: they are there for the breakdown, not as pass/fail criteria.
 
-### Noisy neighbor results
-
-Delivery latency (`sent_at - created_at`) for the quiet tenants:
-
-| Quiet tenants | p50 | p95 |
-| --- | --- | --- |
-| Baseline (no acme) | 47 to 50 ms | 73 to 75 ms |
-| Before the fix (acme flooding) | 159 to 163 s | 315 to 320 s |
-| After the fix (acme flooding) | 55 to 57 ms | 81 to 99 ms |
-
-"The fix" is per-tenant queues with round-robin scheduling, a per-tenant
-in-flight cap, and backpressure (see [The email worker](#the-email-worker)).
-
 ## Connection limits and timeouts
 
 - **Database connections** are capped per process (`DB_POOL_SIZE`,
@@ -337,13 +423,3 @@ docker compose down -v     # stop and delete the database volume
 
 
 
-## Bugs Found Through Load Testing
-
-Load testing with k6 surfaced real problems. Each one was measured, fixed, and re-measured. Full details: [docs/Bug_Log.md](docs/Bug_Log.md).
-
-| Problem | Fix | Before | After |
-| --- | --- | --- | --- |
-| One tenant's flood delayed everyone's email (noisy neighbor) | Per-tenant queues, round-robin scheduling, per-tenant in-flight cap, backpressure | Quiet tenants' p95 delivery: 320 s | 81 to 105 ms |
-| Postgres ran out of connections under stress | Capped connection pools under Postgres's limit, with a short wait and 503 instead of failing | 1,071 500 errors | 0 |
-| Workers maxed out at 100% CPU | Profiled with cProfile; reused SMTP connections, lighter message building, prebuilt SQL; scaled to 6 workers | 9.25 ms CPU per email, about 155 emails/s | 6.2 ms per email, about 265 emails/s |
-| Requests could hang indefinitely | Request and database statement timeouts | Longest request 5 min 44 s (mostly a host pause) | 3.44 s |
