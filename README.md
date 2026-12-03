@@ -194,8 +194,12 @@ processes without reload, 6 workers, `LOADTEST_MODE=true`) and runs one script.
 Change the sizes with `API_PROCESSES` and `WORKER_REPLICAS`, for example
 `WORKER_REPLICAS=8 make load` (lower `WORKER_DB_POOL_SIZE` to stay in the
 connection budget).
-It waits for the queue to drain first (`DRAIN_TIMEOUT`, default 900 s). Seed first
-if `loadtests/keys.json` doesn't exist.
+It waits for the queue to drain first (`DRAIN_TIMEOUT`, default 900 s), then empties
+the `notifications` table and Mailpit (`make reset-data`; tenants, customers and API
+keys are kept, so `keys.json` stays valid). A big table makes the API measurably
+slower, so results are only comparable from the same starting point.
+`KEEP_DATA=1 make load` skips the reset. Seed first if `loadtests/keys.json` doesn't
+exist.
 
 | Script | Shape | Length |
 | --- | --- | --- |

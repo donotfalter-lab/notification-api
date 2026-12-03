@@ -187,3 +187,43 @@ def test_budget_check_leaves_room_for_the_postgres_exporter():
 
     with pytest.raises(ValidationError, match="DB_EXPORTER_CONNECTIONS"):
         Settings(db_connection_budget=97, db_exporter_connections=1)
+
+
+# --- where a job's time goes --------------------------------------------------------------------
+
+
+def _phase_counts() -> dict:
+    phases = ("db_connect", "db_load", "provider_delay", "smtp", "db_record", "redis")
+    return {p: sample("job_phase_seconds_count", phase=p) for p in phases}
+
+
+def test_a_job_records_its_database_and_redis_phases(api):
+    queue_one(api)
+    before = _phase_counts()
+
+    claim_and_process(api, RecordingSender())  # a test sender: no provider_delay / smtp phases
+
+    assert _delta(before, _phase_counts()) == {
+        "db_connect": 1, "db_load": 1, "provider_delay": 0, "smtp": 0, "db_record": 1, "redis": 1,
+    }
+
+
+def test_the_smtp_sender_times_the_fake_delay_and_the_send_separately(monkeypatch):
+    import asyncio
+
+    from app.config import get_worker_settings
+    from tests.test_worker_throughput import FakeSMTP
+    from worker import email as worker_email
+
+    FakeSMTP.script, FakeSMTP.opened = [], []
+    monkeypatch.setattr(worker_email.aiosmtplib, "SMTP", FakeSMTP)
+    settings = get_worker_settings().model_copy(update={"smtp_delay_ms": 20, "smtp_fail_rate": 0})
+    before = (sample("job_phase_seconds_count", phase="provider_delay"),
+              sample("job_phase_seconds_sum", phase="provider_delay"),
+              sample("job_phase_seconds_count", phase="smtp"))
+
+    asyncio.run(worker_email.SmtpSender(settings)(to="a@example.com", subject="s", text="t"))
+
+    assert sample("job_phase_seconds_count", phase="provider_delay") == before[0] + 1
+    assert sample("job_phase_seconds_sum", phase="provider_delay") - before[1] <= 0.02 + 0.01  # at most 20 ms
+    assert sample("job_phase_seconds_count", phase="smtp") == before[2] + 1

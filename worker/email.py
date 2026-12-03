@@ -2,6 +2,7 @@
 
 import asyncio
 import random
+import time
 from email.charset import QP, Charset
 from email.header import Header
 from email.message import Message
@@ -10,6 +11,7 @@ from typing import Protocol
 import aiosmtplib
 
 from app.config import WorkerSettings
+from worker.metrics import JOB_PHASE
 
 
 class SimulatedProviderError(Exception):
@@ -71,11 +73,21 @@ class SmtpSender:
 
     async def __call__(self, *, to: str, subject: str, text: str) -> None:
         s = self.settings
+        started = time.perf_counter()
         if s.smtp_delay_ms:
             await asyncio.sleep(self.rng.uniform(0, s.smtp_delay_ms) / 1000)
+        JOB_PHASE.labels("provider_delay").observe(time.perf_counter() - started)
         if self.rng.random() < s.smtp_fail_rate:
             raise SimulatedProviderError("simulated provider failure (SMTP_FAIL_RATE)")
 
+        started = time.perf_counter()
+        try:
+            await self._send(to=to, subject=subject, text=text)
+        finally:
+            JOB_PHASE.labels("smtp").observe(time.perf_counter() - started)
+
+    async def _send(self, *, to: str, subject: str, text: str) -> None:
+        s = self.settings
         raw = build_message(sender=s.smtp_from, to=to, subject=subject, text=text)
         smtp = self._idle.pop() if self._idle else None
         try:
