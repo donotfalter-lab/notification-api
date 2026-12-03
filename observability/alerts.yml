@@ -1,0 +1,21 @@
+# Example alert rules. They show at http://localhost:9090/alerts; there is no
+# Alertmanager, so nothing is sent anywhere.
+groups:
+  - name: notification-api
+    rules:
+      - alert: ApiP95LatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[1m]))) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency is {{ $value | humanizeDuration }} (over 500 ms for 2 minutes)"
+
+      - alert: DeadLetterGrowing
+        # Every worker reports the same queue gauges, hence max().
+        expr: delta(max(dead_letter_depth)[10m:1m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dead-letter queue grew by {{ $value }} in the last 10 minutes: emails are failing every attempt"

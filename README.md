@@ -245,6 +245,59 @@ in-flight cap, and backpressure (see [The email worker](#the-email-worker)).
   still be accepted; retry it with the same `Idempotency-Key`. Database statements
   stop after `DB_STATEMENT_TIMEOUT_SECONDS`.
 
+## Observability
+
+`docker compose up` (and every `make` target) also starts Prometheus, Grafana and
+the exporters. Config lives in `observability/`.
+
+| Where | What |
+| --- | --- |
+| http://localhost:3000 | Grafana, user `admin`, password `GRAFANA_ADMIN_PASSWORD` from `.env`. The **Notification API** dashboard loads by itself. |
+| http://localhost:9090 | Prometheus: *Status → Targets* (everything scraped every 5 s), *Alerts* |
+| http://localhost:8000/metrics | The API's metrics (all uvicorn processes added up) |
+
+**Dashboard rows:** Infra (CPU and memory per container, Postgres connections and
+transactions/s, Redis memory, next to emails delivered/s), API (requests/s by route,
+5xx, p50/p95/p99 with k6's numbers dashed on top), Tenants, Queue, Delivery, k6.
+
+**Metrics:**
+
+- API (`app/metrics.py`): `http_requests_total{route, method, status, tenant}`,
+  `http_request_duration_seconds{route}`, `rate_limited_total{tenant}`,
+  `backpressure_total{tenant}`. `route` is the route template
+  (`/v1/notifications/{notification_id}`), never the raw path; unknown paths are
+  `unmatched`. The uvicorn processes share a directory (`PROMETHEUS_MULTIPROC_DIR`,
+  emptied at startup) and `/metrics` adds them up.
+- Worker (`worker/metrics.py`, port `WORKER_METRICS_PORT`): `emails_sent_total{tenant,
+  result}` (sent, retry, failed), `email_retries_total`,
+  `email_delivery_latency_seconds{tenant}`, `job_duration_seconds`, and the queue
+  gauges `queue_depth{tenant}`, `inflight_jobs{tenant}`, `queue_delayed`,
+  `dead_letter_depth`. Every worker reports the same queue gauges, so query them with
+  `max`, not `sum`. Prometheus finds every replica through Docker's DNS.
+- Redis (`redis_exporter`), Postgres (`postgres_exporter`, one database connection,
+  counted by `DB_EXPORTER_CONNECTIONS`), containers (`cadvisor`).
+- k6: every `make` test also streams its results to Prometheus
+  (`-o experimental-prometheus-rw`, p95, p99 and avg), tagged `testid=<target>`.
+
+**Per-container CPU on this Docker setup:** Docker here uses the containerd image
+store, which cAdvisor can't read through the Docker socket. So cAdvisor runs without
+it and measures each container's cgroup, and `container_labels`
+(`observability/container_labels.py`, reads the Docker socket read-only) maps each
+cgroup id to its compose service. Queries join the two:
+
+```
+sum by (service) (
+  rate(container_cpu_usage_seconds_total{cpu="total"}[1m])
+  * on (id) group_left (service) container_service_info)
+```
+
+**Alerts** (`observability/alerts.yml`, shown at http://localhost:9090/alerts; no
+Alertmanager, so nothing is sent): API p95 over 500 ms for 2 minutes, and the
+dead-letter queue growing.
+
+Dashboard edits made in Grafana are lost on restart: export the JSON into
+`observability/grafana/dashboards/notification-api.json` to keep them.
+
 ## Running tests
 
 ```bash

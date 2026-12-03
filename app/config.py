@@ -7,6 +7,7 @@ from sqlalchemy import URL
 
 
 LOADTEST_DAILY_EMAIL_QUOTA = 10_000_000
+POSTGRES_RESERVED_CONNECTIONS = 3  # Postgres's superuser_reserved_connections default
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,10 @@ class Settings(BaseSettings):
     api_processes: int = Field(default=1, ge=1)  # uvicorn --workers (docker compose passes it in)
     worker_replicas: int = Field(default=1, ge=1)  # worker containers (docker compose passes it in)
     db_connection_budget: int = Field(default=84, ge=1)
+    # Everything else that connects to Postgres must fit too: postgres_exporter keeps
+    # one connection, and Postgres keeps 3 of max_connections for superusers.
+    postgres_max_connections: int = Field(default=100, ge=1)
+    db_exporter_connections: int = Field(default=1, ge=0)
     # How long to wait for a free connection before answering 503.
     db_pool_timeout_seconds: float = Field(default=5, gt=0)
     db_connect_timeout_seconds: float = Field(default=5, gt=0)
@@ -94,6 +99,14 @@ class Settings(BaseSettings):
                 f"{self.worker_db_pool_size} = {total} > DB_CONNECTION_BUDGET {self.db_connection_budget}. "
                 "Lower a pool size or the number of processes."
             )
+        usable = self.postgres_max_connections - POSTGRES_RESERVED_CONNECTIONS
+        if self.db_connection_budget + self.db_exporter_connections > usable:
+            raise ValueError(
+                f"DB_CONNECTION_BUDGET {self.db_connection_budget} + DB_EXPORTER_CONNECTIONS "
+                f"{self.db_exporter_connections} > {usable} (POSTGRES_MAX_CONNECTIONS "
+                f"{self.postgres_max_connections} minus {POSTGRES_RESERVED_CONNECTIONS} reserved). "
+                "Lower DB_CONNECTION_BUDGET."
+            )
         return self
 
     @field_validator("admin_token")
@@ -122,6 +135,9 @@ class WorkerSettings(Settings):
     smtp_port: int = 1025
     smtp_from: str
     smtp_timeout_seconds: float = Field(default=10, gt=0)
+
+    # Prometheus scrapes each worker at http://<worker>:WORKER_METRICS_PORT/metrics.
+    worker_metrics_port: int = Field(default=9100, ge=1, le=65535)
 
     # Fake a real email provider: random latency up to this many ms...
     smtp_delay_ms: int = Field(default=50, ge=0)

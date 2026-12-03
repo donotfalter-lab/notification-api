@@ -51,3 +51,36 @@ def test_makefile_has_a_target_per_test():
     declared = re.search(r"^TESTS := (.+)$", makefile, re.M).group(1).split()
     assert declared == SCRIPTS
     assert re.search(r"^noisy:", makefile, re.M)
+
+
+def test_every_k6_target_streams_results_to_prometheus():
+    makefile = (ROOT / "Makefile").read_text()
+    # Recursive (=), so $@ is the target being run, not empty.
+    assert re.search(r"^K6 = .*-o experimental-prometheus-rw --tag testid=\$@$", makefile, re.M)
+    k6 = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]["k6"]["environment"]
+    assert k6["K6_PROMETHEUS_RW_SERVER_URL"] == "http://prometheus:9090/api/v1/write"
+    assert k6["K6_PROMETHEUS_RW_TREND_STATS"] == "p(95),p(99),avg"
+
+
+def test_prometheus_scrapes_every_worker_replica_and_accepts_remote_write():
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    assert "--web.enable-remote-write-receiver" in services["prometheus"]["command"]
+    config = yaml.safe_load((ROOT / "observability" / "prometheus.yml").read_text())
+    assert config["global"]["scrape_interval"] == "5s"
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    assert jobs["worker"]["dns_sd_configs"] == [{"names": ["worker"], "type": "A", "port": 9100, "refresh_interval": "10s"}]
+    assert {"api", "worker", "redis", "postgres", "cadvisor", "container_labels"} <= jobs.keys()
+
+
+def test_dashboard_has_every_row():
+    import json
+
+    dashboard = json.loads((ROOT / "observability" / "grafana" / "dashboards" / "notification-api.json").read_text())
+    rows = [p["title"].split(":")[0] for p in dashboard["panels"] if p["type"] == "row"]
+    assert rows == ["Infra", "API", "Tenants", "Queue", "Delivery", "k6 (load test client)"]
+    exprs = " ".join(t["expr"] for p in dashboard["panels"] for t in p.get("targets", []))
+    for metric in ("container_cpu_usage_seconds_total", "http_requests_total", "rate_limited_total",
+                   "backpressure_total", "emails_sent_total", "queue_depth", "inflight_jobs", "dead_letter_depth",
+                   "email_delivery_latency_seconds_bucket", "job_duration_seconds_bucket",
+                   "pg_stat_activity_count", "redis_memory_used_bytes", "k6_vus", "k6_http_req_duration_p95"):
+        assert metric in exprs, metric

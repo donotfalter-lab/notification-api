@@ -21,6 +21,7 @@ INVALID_API_KEY = "Invalid or missing API key"
 
 
 async def get_current_tenant(
+    request: Request,
     raw_key: str | None = Security(api_key_header),
     session: AsyncSession = Depends(get_session),
     redis: Redis = Depends(get_redis),
@@ -28,6 +29,7 @@ async def get_current_tenant(
     tenant = await authenticate(session, redis, raw_key)
     if tenant is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_API_KEY)
+    request.state.tenant_name = tenant.name  # metrics label (app.metrics)
     return tenant
 
 
