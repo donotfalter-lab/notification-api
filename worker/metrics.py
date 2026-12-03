@@ -37,6 +37,18 @@ JOB_DURATION = Histogram(
     "job_duration_seconds", "Time to process one job: lock and load, send, record the result.",
     buckets=(0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5, 5, 10),
 )
+# Where a job's time goes. Phases, in order:
+#   db_connect      take a connection from the pool (waits if all are busy) + pre-ping
+#   db_load         BEGIN + SELECT ... FOR UPDATE (lock and load the notification)
+#   provider_delay  the fake provider latency (SMTP_DELAY_MS), only in SmtpSender
+#   smtp            build the message and send it to the SMTP server
+#   db_record       UPDATE with the result + COMMIT
+#   redis           ack / schedule retry / dead-letter in Redis
+# Wall time: includes waiting for the worker's event loop, which is busy with other jobs.
+JOB_PHASE = Histogram(
+    "job_phase_seconds", "Time spent in each phase of a job (see worker/metrics.py).", ["phase"],
+    buckets=(0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.25, 0.5, 1, 2.5),
+)
 # multiprocess_mode only matters when PROMETHEUS_MULTIPROC_DIR is set (the tests).
 QUEUE_DEPTH = Gauge("queue_depth", "Jobs waiting in each tenant's queue.", ["tenant"], multiprocess_mode="mostrecent")
 INFLIGHT = Gauge("inflight_jobs", "Jobs being processed for each tenant, across all workers.", ["tenant"],

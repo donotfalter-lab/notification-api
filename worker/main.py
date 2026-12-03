@@ -120,9 +120,20 @@ class Worker:
             await queue.ack(self.redis, self.id, entry)
             return
 
+        mark = time.perf_counter()
+
+        def lap(phase: str) -> None:
+            """Record the time since the previous lap as `phase`."""
+            nonlocal mark
+            now = time.perf_counter()
+            metrics.JOB_PHASE.labels(phase).observe(now - mark)
+            mark = now
+
         async with self.sessions() as session, session.begin():
             db = await session.connection()
+            lap("db_connect")
             row = (await db.execute(LOAD_JOB, {"p_id": notification_id})).one_or_none()
+            lap("db_load")
 
             if row is None:
                 logger.warning("job=%s skipped: notification missing or locked by another worker", job_id)
@@ -133,6 +144,7 @@ class Worker:
             else:
                 attempt = row.attempts + 1
                 outcome, error = await self._attempt(notification_id, row, attempt)
+                mark = time.perf_counter()  # the sender records provider_delay and smtp itself
                 sent_at = datetime.now(UTC) if outcome == "sent" else None
                 await db.execute(RECORD_ATTEMPT, {
                     "p_id": notification_id,
@@ -142,6 +154,7 @@ class Worker:
                     "p_sent_at": sent_at,
                 })
         # Committed. Only now update Redis, so a crash in between just re-runs the job.
+        lap("db_record")
         if outcome != "skip":
             self._record_metrics(row, outcome, sent_at)
 
@@ -160,6 +173,7 @@ class Worker:
                 "job=%s failed: giving up after %d attempts (%s); moved to dead-letter",
                 job_id, attempt, error,
             )
+        lap("redis")
 
     @staticmethod
     def _record_metrics(row, outcome: str, sent_at: datetime | None) -> None:
